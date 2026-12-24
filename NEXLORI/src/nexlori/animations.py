@@ -262,7 +262,7 @@ class MotionButton(QToolButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         shape = QPainterPath()
-        shape.addRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 12, 12)
+        shape.addRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
         strength = max(self._hover, 1.0 if self.isChecked() or self.isDown() else 0.0)
         if strength > 0:
             fill = QColor(self._surface)
@@ -282,10 +282,19 @@ class MotionButton(QToolButton):
             painter.drawEllipse(self._ripple_at, radius, radius)
             painter.setClipping(False)
         transformed = self._angle != 0.0 or abs(self._scale - 1.0) > 0.001
-        if transformed and self.icon().isNull():
+        if transformed:
             painter.translate(QRectF(self.rect()).center())
             painter.rotate(self._angle)
             painter.scale(self._scale, self._scale)
+            if not self.icon().isNull():
+                size = self.iconSize()
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                pixmap = self.icon().pixmap(size * 2)
+                painter.drawPixmap(
+                    QRectF(-size.width() / 2, -size.height() / 2, size.width(), size.height()), pixmap, QRectF(pixmap.rect())
+                )
+                painter.end()
+                return
             painter.setFont(self.font())
             painter.setPen(self._accent)
             half = QRectF(-self.width() / 2, -self.height() / 2, self.width(), self.height())

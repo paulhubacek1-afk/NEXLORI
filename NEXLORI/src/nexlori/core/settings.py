@@ -47,10 +47,12 @@ class Settings:
     page_zoom: float = 1.0  # zusätzlich zur Bildschirmskalierung
     adapt_page_theme: bool = False  # standardmäßig kein CSS-Eingriff in fremde Websites
     pride_favorites: list[str] = field(default_factory=lambda: ["pride-gay", "pride-trans", "pride-regenbogen"])
-    toolbar_search_width: int = 560
+    toolbar_search_width: int = 560  # nur wirksam, wenn address_full_width aus ist
+    address_full_width: bool = True  # klassische Adressleiste über die ganze Fensterbreite
+    bookmarks_bar: bool = True  # Lesezeichenleiste, sobald es Lesezeichen gibt
     toolbar_icon_size: int = 18
     toolbar_visible_icons: list[str] = field(
-        default_factory=lambda: ["home", "bookmark", "shield", "spotify", "page_theme", "theme"]
+        default_factory=lambda: ["home", "bookmark", "shield"]
     )
     auto_update_check: bool = True
     auto_update_install: bool = True  # geprüfte Updates im Hintergrund laden und beim Beenden installieren
@@ -116,7 +118,8 @@ class Settings:
             out.append("toolbar_visible_icons: ungültige oder doppelte Icons")
         for field_name in (
             "auto_update_check", "auto_update_install", "memory_saver", "ubol_enabled", "allow_web_popups",
-            "background_on_close", "restore_session", "block_nsfw", "adblock_enabled", "adblock_cosmetic",
+            "background_on_close", "restore_session", "address_full_width", "bookmarks_bar",
+            "block_nsfw", "adblock_enabled", "adblock_cosmetic",
         ):
             if not isinstance(getattr(self, field_name), bool):
                 out.append(f"{field_name}: true oder false erwartet")
@@ -183,6 +186,9 @@ class Settings:
         if isinstance(icons, list) and "adblock_enabled" not in data and "shield" not in icons:
             # Einstellungen aus Versionen vor 1.4: den neuen Shield-Knopf einmalig einblenden.
             values["toolbar_visible_icons"] = [*icons, "shield"]
+        elif isinstance(icons, list) and "bookmarks_bar" not in data and icons == list(TOOLBAR_ICONS):
+            # Nie angepasste Leiste aus 1.6.0 und älter: auf die aufgeräumte klassische Auswahl umstellen.
+            values["toolbar_visible_icons"] = ["home", "bookmark", "shield"]
         settings = cls(**values)
         problems = settings.problems()
         if problems:

@@ -19,6 +19,7 @@ from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QMenu, QToolButton, QVBoxLayout, QWidget
 
 from .animations import fade_in_window
+from .icons import icon
 from .core.themes import Theme, hex_to_rgb, relative_luminance
 
 TITLEBAR_HEIGHT = 42
@@ -89,6 +90,9 @@ class TitleBar(QWidget):
     def __init__(self, window: QWidget):
         super().__init__(window)
         self._window = window
+        self._maximized = False
+        self._icon_color = ""
+        self._tab_bar: QWidget | None = None
         self.setObjectName("titleBar")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)  # sonst bleibt die Leiste neben den Tabs dunkler
         self.setFixedHeight(TITLEBAR_HEIGHT)
@@ -124,15 +128,24 @@ class TitleBar(QWidget):
 
     def set_tab_widgets(self, new_tab_button: QWidget, tab_bar: QWidget) -> None:
         """Put the new-tab control and closable tabs directly in the window's top title bar."""
-        for widget in (new_tab_button, tab_bar):
+        for widget in (tab_bar, new_tab_button):
             widget.setParent(self.tabs_host)
             self.tabs_layout.addWidget(widget)
+        self.tabs_layout.setAlignment(Qt.AlignmentFlag.AlignBottom)
+        self.tabs_layout.addStretch(1)  # freie Fläche rechts zum Verschieben des Fensters
+        # Wie in anderen Browsern beginnt die Leiste direkt mit den Tabs, ohne Programmnamen davor.
+        self.icon_label.hide()
+        self.title_label.hide()
+        self.layout().setContentsMargins(6, 0, 0, 0)
+        tab_bar.available_width = lambda: self.tabs_host.width() - new_tab_button.sizeHint().width() - 12
+        self._tab_bar = tab_bar
         self.tabs_host.setVisible(True)
 
     def _button(self, text: str, tip: str, callback, name: str) -> QToolButton:
         button = QToolButton(self)
         button.setObjectName(name)
         button.setText(text)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         button.setToolTip(tip)
         button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         button.setCursor(Qt.CursorShape.ArrowCursor)
@@ -149,12 +162,24 @@ class TitleBar(QWidget):
     def set_icon(self, icon: QIcon) -> None:
         self.icon_label.setPixmap(icon.pixmap(40, 40))
 
+    def set_look(self, theme: Theme) -> None:
+        """Ersetzt die Schriftzeichen der Fensterknöpfe durch gezeichnete Symbole."""
+        self._icon_color = theme.fg
+        for button, name in ((self.min_button, "minimize"), (self.close_button, "close")):
+            button.setIcon(icon(name, theme.fg, weight=1.3))
+        self.set_maximized(self._maximized)
+
     def set_maximized(self, maximized: bool) -> None:
+        self._maximized = maximized
         self.max_button.setText("❐" if maximized else "☐")
+        if self._icon_color:
+            self.max_button.setIcon(icon("restore" if maximized else "maximize", self._icon_color, weight=1.3))
         self.max_button.setToolTip("Verkleinern" if maximized else "Maximieren")
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if self._tab_bar is not None:
+            self._tab_bar.updateGeometry()
         self.set_title(self.title_label.toolTip() or self.title_label.text())
 
     # ---------------------------------------------------------------- Aktionen

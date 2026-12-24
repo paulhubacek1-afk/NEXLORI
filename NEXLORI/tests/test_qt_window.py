@@ -84,11 +84,15 @@ def test_tabs_and_search_bar_are_above_the_web_page(window):
 
 
 def test_search_bar_uses_the_configured_width(window):
-    assert window.address.width() == window.settings.toolbar_search_width  # vorher: fest ca. 220 px
+    toolbar = window.toolbar_widget
+    assert window.address.width() > toolbar.width() * 0.65         # Standard: klassisch über die ganze Breite
+    window.settings.address_full_width = False
+    window._apply_toolbar_preferences()
+    pump()
+    assert window.address.width() == window.settings.toolbar_search_width
     window.resize(900, 700)
     pump()
     assert 260 <= window.address.width() <= window.settings.toolbar_search_width
-    toolbar = window.toolbar_widget
     center = window.address.mapTo(toolbar, QPoint(0, 0)).x() + window.address.width() / 2
     assert abs(center - toolbar.width() / 2) < toolbar.width() * 0.1       # annähernd mittig
 
@@ -129,7 +133,7 @@ def test_theme_change_updates_title_bar_and_frame(window):
     window.set_theme("pride-trans")
     assert window.theme.name == "pride-trans"
     assert window.theme.surface in window.styleSheet() and "QWidget#titleBar" in window.styleSheet()
-    assert window.resize_frame._border.name().upper() == window.theme.accent.upper()
+    assert window.resize_frame._fill.name().upper() == window.theme.bg.upper()
     assert window.accent_line._colors == tuple(window.theme.stripes)
 
 
@@ -628,3 +632,72 @@ def test_all_animations_run_with_dialogs_and_menus_without_crashing(app, tmp_pat
     assert getattr(win._update_center, "_fade_animation", None) is not None
     win.close()
     pump()
+
+
+# ------------------------------------------------------------------ Klassische Oberfläche
+def test_plus_follows_the_tabs_and_tabs_shrink(window):
+    pump()
+    bar, plus = window.tabs.bar, window.new_tab_button
+
+    def gap():
+        return plus.mapTo(window, QPoint(0, 0)).x() - bar.mapTo(window, QPoint(0, 0)).x() - bar.width()
+
+    assert 0 <= gap() <= 12 and bar.tabRect(0).width() == 220
+    window.new_tab()
+    pump()
+    assert 0 <= gap() <= 12 and bar.tabRect(1).left() == 220
+    for _ in range(7):
+        window.new_tab()
+    pump()
+    assert 72 <= bar.tabRect(0).width() < 220
+    assert plus.mapTo(window, QPoint(plus.width(), 0)).x() <= window.title_bar.min_button.mapTo(window, QPoint(0, 0)).x()
+
+
+def test_bookmarks_bar_appears_overflows_and_removes(window):
+    assert not window.bookmarks_bar.isVisible()
+    window.bookmarks = [{"title": f"Lesezeichen Nummer {i}", "url": f"https://b{i}.example/"} for i in range(20)]
+    window._refresh_bookmarks_bar()
+    pump()
+    bar = window.bookmarks_bar
+    assert bar.isVisible() and bar.more.isVisible() and 0 < len(bar.hidden_items()) < 20
+    assert y_of(window, window.toolbar_widget) < y_of(window, bar) < y_of(window, window.current_view())
+    bar.buttons[0].middleClicked.emit()
+    assert window.tabs.count() == 2 and window.tabs.currentIndex() == 0
+    window._remove_bookmark("https://b0.example/")
+    pump()
+    assert len(window.bookmarks) == 19 and bar.buttons[0].toolTip() == "https://b1.example/"
+    window._set_html_fullscreen(True)
+    assert not bar.isVisible()
+    window._set_html_fullscreen(False)
+    window.settings.bookmarks_bar = False
+    window._apply_toolbar_preferences()
+    assert not bar.isVisible()
+
+
+def test_status_bubble_only_shows_when_needed(window):
+    bubble = window.statusBar()
+    bubble.clearMessage()
+    assert not bubble.isVisible()
+    window._on_link_hovered("https://example.org/" + "x" * 900)
+    assert bubble.isVisible() and bubble.width() < window.width()
+    window._on_link_hovered("")
+    assert not bubble.isVisible()
+    bubble.showMessage("Gespeichert", 60)
+    window._on_link_hovered("")
+    assert bubble.isVisible()
+    pump(150)
+    assert not bubble.isVisible()
+
+
+def test_reload_button_stops_loading_and_tab_menu_closes_others(window):
+    assert loaded(window)
+    window.current_view()._nexlori_loading = True
+    window._update_reload_button()
+    assert window._icon_names[window.reload_button] == "stop"
+    window.current_view()._nexlori_loading = False
+    window._update_reload_button()
+    assert window._icon_names[window.reload_button] == "reload"
+    keep = window.new_tab()
+    window.new_tab()
+    window._close_other_tabs(keep)
+    assert window.tabs.count() == 1 and window.current_view() is keep
