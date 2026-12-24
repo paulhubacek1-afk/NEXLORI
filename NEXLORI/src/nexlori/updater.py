@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +23,10 @@ REPOSITORY = "paulhubacek1-afk/NEXLORI"
 RELEASES_API = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100"
 RELEASES_PAGE = f"https://github.com/{REPOSITORY}/releases"
 PENDING_MANIFEST = "pending-update.json"
+STATE_FILE = "update-state.json"
 PERIODIC_CHECK_SECONDS = 6 * 3600
+RETRY_CHECK_SECONDS = 15 * 60  # nach einem Fehler (z. B. offline beim Start) nicht sechs Stunden warten
+DOWNLOAD_ATTEMPTS = 3
 MAX_EXE_BYTES = 400 * 1024 * 1024
 VERSION_PATTERN = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+]build[.-](\d+))?$", re.IGNORECASE)
 HASH_PATTERN = re.compile(r"^\s*([0-9a-fA-F]{64})\s+Nexlori\.exe\s*$", re.MULTILINE)
@@ -26,6 +34,14 @@ HASH_PATTERN = re.compile(r"^\s*([0-9a-fA-F]{64})\s+Nexlori\.exe\s*$", re.MULTIL
 
 class UpdateError(RuntimeError):
     """An update could not be checked, downloaded, or verified."""
+
+
+class TransientDownloadError(UpdateError):
+    """A network problem that is worth another attempt."""
+
+
+class UpdateCancelled(UpdateError):
+    """The browser is closing or the user stopped the download."""
 
 
 def version_tuple(value: str) -> tuple[int, int, int, int]:
@@ -118,36 +134,73 @@ def check_for_update(current_version: str, timeout: float = 8.0) -> dict[str, An
     }
 
 
-def _download(url: str, target: Path, *, timeout: float = 35.0, max_bytes: int = MAX_EXE_BYTES) -> None:
+def _download(
+    url: str,
+    target: Path,
+    *,
+    timeout: float = 35.0,
+    max_bytes: int = MAX_EXE_BYTES,
+    progress: Callable[[int, int], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> None:
     if not url.startswith("https://"):
         raise UpdateError("Das Update wurde von einer unsicheren Download-Adresse angeboten.")
     request = urllib.request.Request(url, headers={"User-Agent": "Nexlori-Updater"})
     total = 0
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response, target.open("wb") as output:
-            length = response.headers.get("Content-Length")
-            if length and int(length) > max_bytes:
+            length = int(response.headers.get("Content-Length") or 0)
+            if length > max_bytes:
                 raise UpdateError("Die Update-Datei ist größer als erlaubt.")
+            if length and shutil.disk_usage(target.parent).free < length + 50 * 1024 * 1024:
+                raise UpdateError("Für das Update ist nicht genug Speicherplatz frei.")
             while True:
-                chunk = response.read(1024 * 1024)
+                if should_stop is not None and should_stop():
+                    raise UpdateCancelled("Der Update-Download wurde abgebrochen.")
+                chunk = response.read(256 * 1024)
                 if not chunk:
                     break
                 total += len(chunk)
                 if total > max_bytes:
                     raise UpdateError("Die Update-Datei ist größer als erlaubt.")
                 output.write(chunk)
+                if progress is not None:
+                    progress(total, length)
+            if length and total < length:
+                raise TransientDownloadError("Der Update-Download ist vorzeitig abgebrochen.")
     except UpdateError:
         target.unlink(missing_ok=True)
         raise
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
         target.unlink(missing_ok=True)
-        raise UpdateError("Die Update-Datei konnte nicht heruntergeladen werden.") from exc
+        raise TransientDownloadError("Die Update-Datei konnte nicht heruntergeladen werden.") from exc
     if total == 0:
         target.unlink(missing_ok=True)
-        raise UpdateError("GitHub hat eine leere Update-Datei geliefert.")
+        raise TransientDownloadError("GitHub hat eine leere Update-Datei geliefert.")
 
 
-def download_verified_update(release: dict[str, Any], destination_dir: str | Path) -> Path:
+def _download_with_retry(url: str, target: Path, *, should_stop: Callable[[], bool] | None = None, **options) -> None:
+    """Kurze Verbindungsabbrüche überbrücken; Prüfsummen- und Größenfehler werden nie wiederholt."""
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            _download(url, target, should_stop=should_stop, **options)
+            return
+        except TransientDownloadError:
+            if attempt == DOWNLOAD_ATTEMPTS:
+                raise
+            for _ in range(attempt * 20):  # 2 s, dann 4 s – abbrechbar
+                if should_stop is not None and should_stop():
+                    raise UpdateCancelled("Der Update-Download wurde abgebrochen.") from None
+                time.sleep(0.1)
+
+
+def download_verified_update(
+    release: dict[str, Any],
+    destination_dir: str | Path,
+    *,
+    progress: Callable[[int, int], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> Path:
     """Download the EXE and verify it against that release's SHA-256 sidecar."""
     # check_for_update returns a normalized release; accepting GitHub's raw key as well keeps helpers testable.
     assets = {
@@ -160,17 +213,17 @@ def download_verified_update(release: dict[str, Any], destination_dir: str | Pat
         raise UpdateError("Dem Release fehlen Nexlori.exe oder die SHA-256-Prüfsumme.")
     destination = Path(destination_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="nexlori-update-") as temp:
+    with tempfile.TemporaryDirectory(prefix="nexlori-update-", dir=destination) as temp:
         temp_dir = Path(temp)
         hash_file = temp_dir / "Nexlori.exe.sha256"
-        _download(str(hash_url), hash_file, max_bytes=4096)
+        _download_with_retry(str(hash_url), hash_file, max_bytes=4096, should_stop=should_stop)
         sidecar = hash_file.read_text(encoding="ascii", errors="strict")
         match = HASH_PATTERN.fullmatch(sidecar.strip())
         if not match:
             raise UpdateError("Die SHA-256-Prüfsumme hat ein ungültiges Format.")
         expected = match.group(1).lower()
         downloaded = temp_dir / "Nexlori.exe"
-        _download(str(exe_url), downloaded)
+        _download_with_retry(str(exe_url), downloaded, progress=progress, should_stop=should_stop)
         actual = _sha256_file(downloaded)
         if not hmac.compare_digest(actual, expected):
             raise UpdateError("Die Prüfsumme passt nicht zur EXE. Das Update wurde verworfen.")
@@ -218,6 +271,8 @@ def pending_update(update_dir: str | Path, current_version: str) -> dict[str, st
     download is never installed.
     """
     directory = Path(update_dir)
+    for leftover in directory.glob("nexlori-update-*"):  # Reste eines hart beendeten Downloads
+        shutil.rmtree(leftover, ignore_errors=True)
     manifest = directory / PENDING_MANIFEST
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
@@ -238,6 +293,49 @@ def pending_update(update_dir: str | Path, current_version: str) -> dict[str, st
         discard_pending_update(directory)
         return None
     return {"version": str(data["version"]), "path": str(staged), "url": str(data.get("url") or RELEASES_PAGE)}
+
+
+def read_update_state(update_dir: str | Path) -> dict[str, str]:
+    """Zuletzt gestartete Version und letzter erfolgreicher Update-Check (rein lokal)."""
+    try:
+        data = json.loads((Path(update_dir) / STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, str)} if isinstance(data, dict) else {}
+
+
+def write_update_state(update_dir: str | Path, **changes: str) -> None:
+    directory = Path(update_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / STATE_FILE
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({**read_update_state(directory), **changes}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def describe_last_check(value: str, now: datetime | None = None) -> str:
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return "Noch nicht geprüft"
+    now = now or datetime.now()
+    if moment.tzinfo is not None:
+        return "Noch nicht geprüft"
+    minutes = int((now - moment).total_seconds() // 60)
+    if 0 <= minutes < 2:
+        return "Gerade eben geprüft"
+    if 0 <= minutes < 60:
+        return f"Zuletzt geprüft vor {minutes} Minuten"
+    if moment.date() == now.date():
+        return f"Zuletzt geprüft heute um {moment:%H:%M} Uhr"
+    return f"Zuletzt geprüft am {moment:%d.%m.%Y um %H:%M} Uhr"
+
+
+def was_updated(previous: str, current: str) -> bool:
+    try:
+        return version_tuple(current) > version_tuple(previous)
+    except ValueError:
+        return False
 
 
 def can_self_update(target_exe: str | Path | None = None) -> bool:

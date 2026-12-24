@@ -5,6 +5,7 @@ Aufruf (im Projektordner):
     python packaging/make_icon.py        # optional, erzeugt das Icon
     python packaging/build_exe.py        # Ergebnis: dist/Nexlori.exe
 """
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +24,8 @@ args = [
     # Keep the browser engine modules visible to PyInstaller's QtWebEngine collection hooks.
     "--hidden-import", "PySide6.QtWebEngineCore",
     "--hidden-import", "PySide6.QtWebEngineWidgets",
+    # Seite „Was ist neu?“ (nexlori://whats-new) liest das Änderungsprotokoll aus der EXE.
+    "--add-data", f"{root / 'CHANGELOG.md'}{os.pathsep}nexlori",
     "--distpath", str(root / "dist"),
     "--workpath", str(root / "build"),
     "--specpath", str(root / "build"),

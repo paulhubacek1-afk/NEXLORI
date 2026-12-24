@@ -196,3 +196,79 @@ def test_missing_or_broken_manifest_cleans_up(tmp_path):
 def test_self_update_is_only_possible_for_the_frozen_windows_exe(tmp_path):
     assert can_self_update(tmp_path / "Nexlori.exe") is False  # Tests laufen nicht als gefrorene EXE
     assert start_windows_self_update(tmp_path / "x", "https://example.test", target_exe=tmp_path / "Nexlori.exe") is False
+
+
+# ------------------------------------------------------------------ Fortschritt, Wiederholung, Abbruch (1.6)
+import http.client  # noqa: E402
+import io  # noqa: E402
+from datetime import datetime  # noqa: E402
+
+from nexlori import updater  # noqa: E402
+
+
+class _Response(io.BytesIO):
+    def __init__(self, data, length=None):
+        super().__init__(data)
+        self.headers = {"Content-Length": str(len(data) if length is None else length)}
+
+
+def test_download_reports_progress_and_can_be_cancelled(monkeypatch, tmp_path):
+    data = b"x" * 700_000
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: _Response(data))
+    seen = []
+    target = tmp_path / "file"
+    updater._download("https://example.test/f", target, progress=lambda done, total: seen.append((done, total)))
+    assert seen[-1] == (700_000, 700_000) and len(seen) == 3 and target.read_bytes() == data
+    with pytest.raises(updater.UpdateCancelled):
+        updater._download("https://example.test/f", target, should_stop=lambda: True)
+    assert not target.exists()
+
+
+def test_download_retries_interrupted_transfers_only(monkeypatch, tmp_path):
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    answers = [_Response(b"abc", length=10), http.client.IncompleteRead(b""), _Response(b"0123456789")]
+
+    def urlopen(*_a, **_k):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    updater._download_with_retry("https://example.test/f", tmp_path / "file")
+    assert (tmp_path / "file").read_bytes() == b"0123456789" and not answers
+
+    calls = []
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: calls.append(1) or _Response(b"x" * 50))
+    with pytest.raises(UpdateError, match="größer"):
+        updater._download_with_retry("https://example.test/f", tmp_path / "file", max_bytes=10)
+    assert len(calls) == 1
+
+
+def test_download_refuses_when_the_disk_is_full(monkeypatch, tmp_path):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: _Response(b"abc"))
+    monkeypatch.setattr("shutil.disk_usage", lambda _p: type("U", (), {"free": 10})())
+    with pytest.raises(UpdateError, match="Speicherplatz"):
+        updater._download("https://example.test/f", tmp_path / "file")
+
+
+def test_update_state_and_leftovers(tmp_path):
+    assert updater.read_update_state(tmp_path) == {}
+    updater.write_update_state(tmp_path, last_version="1.6.0")
+    updater.write_update_state(tmp_path, last_check="2026-12-24T12:00:00")
+    assert updater.read_update_state(tmp_path) == {"last_version": "1.6.0", "last_check": "2026-12-24T12:00:00"}
+    (tmp_path / "nexlori-update-abc").mkdir()
+    (tmp_path / "nexlori-update-abc" / "Nexlori.exe").write_bytes(b"x")
+    pending_update(tmp_path, "1.6.0")
+    assert not (tmp_path / "nexlori-update-abc").exists()
+
+
+def test_last_check_text_and_build_updates():
+    now = datetime(2026, 12, 24, 12, 30)
+    assert updater.describe_last_check("", now) == "Noch nicht geprüft"
+    assert updater.describe_last_check("2026-12-24T12:10:00", now) == "Zuletzt geprüft vor 20 Minuten"
+    assert updater.describe_last_check("2026-12-24T08:05:00", now) == "Zuletzt geprüft heute um 08:05 Uhr"
+    assert updater.describe_last_check("2026-12-20T08:05:00", now).startswith("Zuletzt geprüft am 20.12.2026")
+    assert updater.was_updated("1.5.1", "1.6.0") and updater.was_updated("1.6.0", "1.6.0-build.142")
+    assert not updater.was_updated("1.6.0", "1.6.0") and not updater.was_updated("kaputt", "1.6.0")
+    assert find_update("1.6.0", [release("1.6.0"), release("1.6.0-build.142")])["tag_name"] == "v1.6.0-build.142"

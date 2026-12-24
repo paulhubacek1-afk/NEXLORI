@@ -53,6 +53,20 @@ def window(app, tmp_path):
     _INSTALLED_THEMES.clear()
 
 
+def pump_until(condition, timeout=8000):
+    """Wartet auf ein Ergebnis statt auf eine feste Zeit (langsame Rechner)."""
+    for _ in range(timeout // 50):
+        if condition():
+            return True
+        pump(50)
+    return condition()
+
+
+def loaded(win):
+    return pump_until(lambda: not any(
+        getattr(win.tabs.widget(i), "_nexlori_loading", False) for i in range(win.tabs.count())))
+
+
 def y_of(win, widget):
     return widget.mapTo(win, QPoint(0, 0)).y()
 
@@ -176,9 +190,10 @@ def test_tab_sleep_marks_and_wakes_tabs(window):
     first._nexlori_start = False                 # Startseiten werden nie schlafen gelegt
     window.new_tab(start_page=False, url="about:blank")
     pump()
+    assert loaded(window)
     window.settings.builtin_addons["tab-sleep"] = True
     window.settings.tab_sleep_minutes = 2
-    window._tab_activity[first] = 0.0            # sehr lange nicht benutzt
+    window._tab_activity[first] = -1e9           # sehr lange nicht benutzt
     window._sleep_tick()
     pump()
     assert first.page().lifecycleState() == QWebEnginePage.LifecycleState.Discarded
@@ -192,13 +207,14 @@ def test_tab_sleep_marks_and_wakes_tabs(window):
 def test_memory_saver_spares_current_tab_and_can_sleep_background_tabs(window):
     first = window.current_view()
     first._nexlori_start = False
-    window._tab_activity[first] = 0.0
+    window._tab_activity[first] = -1e9
     window.settings.memory_saver = True
     window._sleep_tick()                         # der aktive Tab bleibt trotz Speichersparmodus wach
     assert first.page().lifecycleState() == QWebEnginePage.LifecycleState.Active
     second = window.new_tab(start_page=False, url="about:blank")
     pump()
-    window._tab_activity[first] = 0.0
+    assert loaded(window)
+    window._tab_activity[first] = -1e9
     window._tab_activity[second] = __import__("time").monotonic()
     window._sleep_tick()                         # der alte Hintergrund-Tab wird entladen
     assert first.page().lifecycleState() == QWebEnginePage.LifecycleState.Discarded
@@ -425,3 +441,190 @@ def test_site_geolocation_permission_is_denied_by_default(window, monkeypatch):
     )
     window._handle_site_permission(request)
     assert request.result == "denied"
+
+
+# ------------------------------------------------------------------ 1.6: Update-Center, Sitzung, Animationen
+def _fake_updates(monkeypatch, release, *, fail=None):
+    from nexlori import updater
+    monkeypatch.setattr(qb, "can_self_update", lambda *_a: True)
+    monkeypatch.setattr(updater, "check_for_update", lambda _v: release)
+
+    def download(rel, directory, *, progress, should_stop):
+        if fail:
+            raise updater.UpdateError(fail)
+        for done in (10, 55, 100):
+            progress(done, 100)
+        staged = Path(directory) / "Nexlori.exe.pending"
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(b"MZ")
+        return staged
+
+    monkeypatch.setattr(updater, "download_verified_update", download)
+
+
+RELEASE = {"version": "99.0.0", "tag": "v99.0.0", "url": "https://example.test/r", "body": "- neu", "assets": []}
+
+
+def test_update_runs_from_check_to_restart_and_keeps_tabs(window, monkeypatch):
+    _fake_updates(monkeypatch, RELEASE)
+    percents = []
+    original = window._set_update_view
+    monkeypatch.setattr(window, "_set_update_view", lambda state, **kw: (percents.append(kw.get("percent")), original(state, **kw)))
+    window.check_for_updates()
+    assert pump_until(lambda: window._update_view["state"] == "ready")
+    assert {10, 55, 100} <= set(percents)
+    assert window.update_button.isVisible() and "99.0.0" in window.update_button.text()
+    assert window._update_center.button.text() == "Jetzt neu starten"
+
+    started = []
+    monkeypatch.setattr(qb, "start_windows_self_update", lambda path, url, relaunch: started.append(relaunch) or True)
+    monkeypatch.setattr(QApplication, "quit", staticmethod(lambda: None))
+    game = window.new_tab(start_page=False)
+    window._show_internal_page(game, "nexlori://game")
+    window._update_center.button.click()
+    assert started == [True] and window._closing
+    from nexlori.core.session import take_session
+    assert [t["url"] for t in take_session(window.session_path)["tabs"]] == ["nexlori://game"]
+
+
+def test_failed_update_is_shown_and_silent_failures_stay_quiet(window, monkeypatch):
+    _fake_updates(monkeypatch, RELEASE, fail="Prüfsumme falsch")
+    window._start_silent_update_check()
+    assert pump_until(lambda: window._update_view["state"] == "error")
+    assert window._update_center is None and not window.update_button.isVisible()
+    window.check_for_updates()
+    assert pump_until(lambda: window._update_view["state"] == "error" and window._update_worker is None)
+    assert window._update_center.detail.text() == "Prüfsumme falsch"
+
+
+def test_manual_install_mode_only_announces_the_update(window, monkeypatch):
+    _fake_updates(monkeypatch, RELEASE)
+    window.settings.auto_update_install = False
+    window._start_silent_update_check()
+    assert pump_until(lambda: window._update_view["state"] == "available")
+    assert window._pending_update is None and len(window.toasts.toasts) == 1
+    window._start_silent_update_check()
+    pump(300)
+    assert len(window.toasts.toasts) == 1       # dieselbe Version wird nicht alle sechs Stunden neu gemeldet
+    window._on_update_primary()
+    assert pump_until(lambda: window._update_view["state"] == "ready")
+
+
+def test_session_restore_loads_background_tabs_lazily(app, tmp_path):
+    from nexlori.core.session import save_session
+    save_session(tmp_path / "session.json", [
+        {"url": "nexlori://game", "title": "Arcade"}, {"url": "nexlori://addons", "title": "Meine Add-ons"}], 0)
+    settings = Settings()
+    settings.auto_update_check = False
+    settings.animations = "off"
+    settings.restore_session = True
+    win = qb.NexloriWindow(settings, tmp_path / "settings.json", None, self_test=True)
+    win.show()
+    pump(600)
+    try:
+        assert win.tabs.count() == 2
+        assert win.current_view()._nexlori_internal == "nexlori://game"
+        second = win.tabs.widget(1)
+        assert second._nexlori_deferred == "nexlori://addons" and win.tabs.tabText(1) == "Meine Add-ons"
+        win.tabs.setCurrentIndex(1)
+        pump()
+        assert second._nexlori_deferred is None and second._nexlori_internal == "nexlori://addons"
+        win.tabs.setCurrentIndex(0)
+    finally:
+        win.close()
+        pump()
+    assert (tmp_path / "session.json").exists()     # Option an: wieder gespeichert
+
+
+def test_session_is_not_kept_without_the_option(window):
+    window._show_internal_page(window.current_view(), "nexlori://game")
+    window._store_session()
+    assert not window.session_path.exists()
+
+
+def test_closed_tab_can_be_reopened(window):
+    view = window.new_tab(start_page=False)
+    window._show_internal_page(view, "nexlori://game")
+    pump()
+    window.close_tab(window.tabs.indexOf(view))
+    assert window.tabs.count() == 1
+    window.reopen_closed_tab()
+    assert window.tabs.count() == 2 and window.current_view()._nexlori_internal == "nexlori://game"
+    window.reopen_closed_tab()
+    assert window.tabs.count() == 2
+
+
+def test_whats_new_page_opens_from_the_address_bar(window):
+    window.address.setText("nexlori://whats-new")
+    window.navigate_address()
+    assert loaded(window)
+    assert window.current_view()._nexlori_internal == "nexlori://whats-new"
+
+
+def test_new_version_is_announced_once(window):
+    from nexlori.updater import read_update_state, write_update_state
+    write_update_state(window.update_dir, last_version="1.0.0")
+    window._announce_new_version()
+    assert len(window.toasts.toasts) == 1
+    assert read_update_state(window.update_dir)["last_version"] == qb.APP_VERSION
+    window._announce_new_version()
+    assert len(window.toasts.toasts) == 1
+
+
+def test_download_card_reports_progress_and_result(window, tmp_path):
+    from PySide6.QtCore import QObject, Signal
+    states = qb.QWebEngineDownloadRequest.DownloadState
+
+    class FakeDownload(QObject):
+        receivedBytesChanged = Signal()
+        stateChanged = Signal(object)
+        received, current = 0, states.DownloadInProgress
+
+        def totalBytes(self):
+            return 4 * 1048576
+
+        def receivedBytes(self):
+            return self.received
+
+        def state(self):
+            return self.current
+
+        def cancel(self):
+            pass
+
+    download = FakeDownload()
+    window._track_download(download, tmp_path / "datei.zip")
+    toast = window.toasts.toasts[0]
+    download.received = 1048576
+    download.receivedBytesChanged.emit()
+    assert toast.bar.value() == 25 and toast.detail.text() == "1,0 von 4,0 MB"
+    download.current = states.DownloadCompleted
+    download.stateChanged.emit(states.DownloadCompleted)
+    assert toast.detail.text() == "Download fertig" and toast.action.text() == "Ordner öffnen"
+
+
+def test_all_animations_run_with_dialogs_and_menus_without_crashing(app, tmp_path):
+    """Der frühere App-weite Ereignisfilter brachte Chromium beim Start zum Absturz."""
+    settings = Settings()
+    settings.auto_update_check = False
+    win = qb.NexloriWindow(settings, tmp_path / "settings.json", None, self_test=True)
+    qb.DialogThemer(lambda: win.theme, win, lambda: win.motion)
+    win.show()
+    pump(800)
+    menu = win.more_menu
+    menu.popup(win.mapToGlobal(QPoint(200, 200)))
+    pump(250)
+    assert getattr(menu, "_fade_animation", None) is not None
+    menu.close()
+    win.show_update_center()
+    win.show_find()
+    win.set_theme("pride-trans")
+    win.reload_current()
+    win.new_tab()
+    pump(700)
+    win.hide_find()
+    pump(300)
+    assert not win.find_bar.isVisible()
+    assert getattr(win._update_center, "_fade_animation", None) is not None
+    win.close()
+    pump()

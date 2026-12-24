@@ -1,6 +1,6 @@
-# NEXLORI 1.4.0
+# NEXLORI 1.6.0
 
-Nexlori ist ein anpassbarer Windows-Browser auf Basis von Qt WebEngine/Chromium. Version 1.4.0 enthält über 100 Themes samt Theme-Shop, den eingebauten Werbeblocker Nexlori Shield, eingebaute Add-ons, einen Add-on-Manager mit uBlock Origin Lite, einen Spotify-Mini-Player, einen verschlüsselten Passwort-Tresor und vollautomatische Updates.
+Nexlori ist ein anpassbarer Windows-Browser auf Basis von Qt WebEngine/Chromium. Version 1.6.0 enthält über 100 Themes samt Theme-Shop, den eingebauten Werbeblocker Nexlori Shield, eingebaute Add-ons, einen Add-on-Manager, einen Spotify-Mini-Player, einen verschlüsselten Passwort-Tresor und vollautomatische Updates.
 
 ## Windows-Download
 
@@ -17,6 +17,7 @@ Nexlori ist ein anpassbarer Windows-Browser auf Basis von Qt WebEngine/Chromium.
 - **Nexlori Shield:** eingebauter Werbe- und Trackerblocker mit automatisch aktualisierten Filterlisten, Zähler pro Website, Pause pro Website und Überspringen von YouTube-Werbung.
 - uBlock Origin Lite als zusätzliches Manifest-V3-Add-on sowie ein Manager für weitere kompatible Erweiterungen.
 - Einstellungen für Themes, Add-ons, Pop-ups, Zoom und automatische Update-Prüfung.
+- Animierte Oberfläche (Tabs, Browserleiste, Startseite), in den Einstellungen reduzierbar oder abschaltbar.
 - Spotify-Mini-Player, Lesezeichen, Verlauf, Downloads, Seitensuche und Zoom.
 - Verschlüsselter Passwort-Tresor und Passwortgenerator.
 - Automatische Updates: neue Versionen werden im Hintergrund geladen, per SHA-256 geprüft und beim Beenden installiert (oder sofort per Update-Knopf).

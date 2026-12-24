@@ -13,8 +13,17 @@ def build_start_page(
     search_url: str,
     pride_mode: bool = False,
     bookmarks: list[dict[str, str]] | None = None,
+    motion: str = "full",
 ) -> str:
     """A polished, theme-aware private start page; its animations never affect normal websites."""
+    # Die Animationsstufe aus den Einstellungen gilt auch hier, nicht nur für die Browserleisten.
+    aurora = (
+        '<div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>' if motion == "full" and not pride_mode else ""
+    )
+    motion_css = {
+        "off": "*,*::before,*::after { animation:none !important; transition:none !important; }",
+        "reduced": ".stripe,.pride-glow { animation:none !important; }",
+    }.get(motion, "")
     colors = ", ".join(theme.stripes or (theme.accent,))
     search_template = json.dumps(search_url, ensure_ascii=False)
     pride_visuals = (
@@ -97,9 +106,24 @@ small {{ display:block; opacity:.68; margin-top:7px; line-height:1.45; }}
 @keyframes page-enter {{ from {{ opacity:0; transform:translateY(9px); }} to {{ opacity:1; transform:translateY(0); }} }}
 @keyframes tile-enter {{ from {{ opacity:0; transform:translateY(10px); }} to {{ opacity:1; transform:translateY(0); }} }}
 @keyframes stripe-flow {{ from {{ background-position:0 0; }} to {{ background-position:100% 0; }} }}
+.hello {{ display:flex; align-items:baseline; gap:12px; margin:18px 0 0; font-size:17px; }}
+.hello time {{ color:{theme.accent}; font-weight:800; font-variant-numeric:tabular-nums; }}
+.aurora {{ position:fixed; inset:0; z-index:0; overflow:hidden; pointer-events:none; }}
+.aurora i {{ position:absolute; width:46vw; height:46vw; border-radius:50%; opacity:.13; will-change:transform;
+  background:radial-gradient(closest-side,{theme.accent},transparent); animation:aurora-drift 26s ease-in-out infinite alternate; }}
+.aurora i:nth-child(1) {{ left:-14vw; top:-16vw; }}
+.aurora i:nth-child(2) {{ right:-16vw; top:12vh; animation-delay:-9s; animation-duration:32s; }}
+.aurora i:nth-child(3) {{ left:26vw; bottom:-30vw; animation-delay:-17s; animation-duration:38s; }}
+@keyframes aurora-drift {{ from {{ transform:translate3d(-3vw,-2vh,0) scale(.92); }} to {{ transform:translate3d(5vw,5vh,0) scale(1.12); }} }}
+main > h1 {{ animation:page-enter .6s .05s cubic-bezier(.2,.8,.2,1) both; }}
+main > .intro {{ animation:page-enter .6s .11s cubic-bezier(.2,.8,.2,1) both; }}
+main > .bar {{ animation:page-enter .6s .17s cubic-bezier(.2,.8,.2,1) backwards; }}
+.bookmark-chip {{ animation:tile-enter .45s ease backwards; }}
 {pride_css}
+{motion_css}
 @media (prefers-reduced-motion:reduce) {{ *,*::before,*::after {{ animation:none !important; transition:none !important; }} }}
-</style></head><body>{pride_visuals}<main><div class="stripe"></div><span class="mark">NEXLORI / BROWSER</span>
+</style></head><body>{aurora}{pride_visuals}<main><div class="stripe"></div><span class="mark">NEXLORI / BROWSER</span>
+<div class="hello"><time id="clock"></time><span id="greeting"></span></div>
 <h1>Das Web. Auf deine Art.</h1><p class="intro">Ein Browser, der sich deinem Stil anpasst – mit persönlicher Farbwelt, ruhiger Oberfläche und lokalem Schutz.</p>{pride_pill}
 <form class="bar" id="search"><input id="query" autocomplete="off" autofocus placeholder="Suchen oder Webadresse eingeben" aria-label="Suchen oder Webadresse eingeben"><button type="submit">Los ↗</button></form>
 <section class="bookmarks-section"><h2 class="section-title">Deine Lesezeichen</h2><div class="bookmark-list">{bookmark_markup}</div></section>
@@ -114,6 +138,13 @@ small {{ display:block; opacity:.68; margin-top:7px; line-height:1.45; }}
 </div>{('<section class="projects-section"><h2 class="section-title">Meine Online-Projekte</h2><div class="project-grid">' + project_markup + '</div></section>') if project_markup else ''}<div class="foot">Nexlori · Chromium-WebEngine · Schutz und Einstellungen bleiben lokal.</div>
 <script>
 const template = {search_template};
+const clock=document.getElementById('clock'), greeting=document.getElementById('greeting');
+function showTime() {{
+ const now=new Date(), hour=now.getHours();
+ clock.textContent=now.toLocaleTimeString('de-DE',{{hour:'2-digit',minute:'2-digit'}});
+ greeting.textContent=hour<5?'Gute Nacht':hour<11?'Guten Morgen':hour<18?'Guten Tag':'Guten Abend';
+}}
+showTime(); setInterval(showTime,5000);
 document.getElementById('search').addEventListener('submit', function(e) {{
  e.preventDefault(); const q=document.getElementById('query').value.trim(); if(!q) return;
  const looksLikeUrl=/^(https?:\\/\\/|file:\\/\\/)/i.test(q) || (/^[^\\s]+\\.[^\\s]+$/.test(q) && !q.includes(' '));

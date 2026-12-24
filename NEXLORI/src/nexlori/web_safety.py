@@ -118,7 +118,7 @@ def _shell(theme, title: str, body: str, *, animation: bool = True) -> str:
 .card { animation:rise .36s ease-out both; }
 a,button,.card { transition:transform .18s ease,border-color .18s ease,background .18s ease; }
 a:hover,button:hover { transform:translateY(-2px); }
-""" if animation else ""
+""" if animation else "*,*::before,*::after { animation:none !important; transition:none !important; }"
     return f"""<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)} · Nexlori</title>
