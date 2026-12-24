@@ -1,8 +1,8 @@
 # Nexlori – Änderungsprotokoll
 
-## 1.6.0 – Klassische Oberfläche, Animationen und Update-Center
+## 1.7.0 – Klassische Browser-Oberfläche
 
-### Klassische Browser-Oberfläche
+### Neue Oberfläche
 - Gleich breite Tabs, das Plus sitzt direkt hinter dem letzten Tab. Rechtsklick auf einen Tab öffnet ein Menü zum Duplizieren und Schließen.
 - Adressleiste über die ganze Breite, einheitlich gezeichnete Symbole statt Schriftzeichen, flachere Leisten.
 - Lesezeichenleiste unter der Adressleiste, mit Menü für alles, was nicht hineinpasst.
@@ -10,12 +10,15 @@
 - Linkziele und Meldungen erscheinen nur bei Bedarf unten links statt in einer festen Statusleiste.
 - Neue Tab-Seite mit Logo, Suchfeld und runden Schnellzugriffen.
 - Spotify, Website-Farben und Themes stehen im Menü und in den Einstellungen; über „Browserleiste anpassen“ kommen die Knöpfe zurück.
+- Der Farbhintergrund der Startseite ist dezenter; Uhrzeit und Begrüßung sind entfallen.
+
+## 1.6.0 – Neue Animationen und Update-Center
 
 ### Animationen
 - Tabs: Die Akzentlinie gleitet zum aktiven Tab, neue Tabs leuchten kurz auf und ladende Tabs zeigen einen drehenden Ring. Danach erscheint das Symbol der Website.
 - Browserleiste: weicher Hover, Klick-Welle, drehendes „Neu laden“ und hüpfendes Lesezeichen.
 - Der Ladebalken hat einen Lichtstreifen, die Seitensuche klappt auf und zu, Menüs und Dialoge blenden ein.
-- Startseite mit dezent bewegtem Farbhintergrund.
+- Startseite mit bewegtem Farbhintergrund, Uhrzeit und Begrüßung.
 - Die Einstellung „Animationen“ gilt jetzt auch für die Startseite; „Aus“ schaltet dort wirklich alles ab.
 
 ### Updates
@@ -33,7 +36,7 @@
 ### Behoben
 - Möglicher Absturz, weil ein anwendungsweiter Ereignisfilter auch interne Chromium-Objekte bearbeitete.
 - Beenden während eines laufenden Update-Downloads bricht den Download jetzt sauber ab.
-- Schief sitzende Symbole in der Adressleiste.
+- Farbkanten in der Titelleiste neben den Tabs und schief sitzende Symbole in der Adressleiste.
 
 ## 1.5.1 – Sicherer Website-Schutz und Python-Updates
 

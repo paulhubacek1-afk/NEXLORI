@@ -1,6 +1,6 @@
 ; Nexlori Windows installer. Builds from dist/Nexlori.exe after PyInstaller completes.
 #ifndef MyAppVersion
-  #define MyAppVersion "1.6.0"
+  #define MyAppVersion "1.7.0"
 #endif
 
 [Setup]
