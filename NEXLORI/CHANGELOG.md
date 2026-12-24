@@ -1,5 +1,31 @@
 # Nexlori – Änderungsprotokoll
 
+## 1.6.0 – Neue Animationen und Update-Center
+
+### Animationen
+- Tabs: Die Akzentlinie gleitet zum aktiven Tab, neue Tabs leuchten kurz auf und ladende Tabs zeigen einen drehenden Ring. Danach erscheint das Symbol der Website.
+- Browserleiste: weicher Hover, Klick-Welle, drehendes „Neu laden“ und hüpfendes Lesezeichen.
+- Der Ladebalken hat einen Lichtstreifen, die Seitensuche klappt auf und zu, Menüs und Dialoge blenden ein.
+- Startseite mit bewegtem Farbhintergrund, Uhrzeit und Begrüßung.
+- Die Einstellung „Animationen“ gilt jetzt auch für die Startseite; „Aus“ schaltet dort wirklich alles ab.
+
+### Updates
+- **Update-Center:** Suche, Download-Fortschritt, Neuerungen und Neustart in einem Fenster. Der Fortschritt steht auch in der Browserleiste.
+- **Tabs bleiben erhalten:** Nach dem Update-Neustart öffnet Nexlori deine Tabs wieder. Hintergrund-Tabs laden erst beim Anklicken.
+- Abgebrochene Downloads werden bis zu dreimal versucht. Nach einem Verbindungsfehler sucht Nexlori nach 15 Minuten erneut statt erst nach 6 Stunden.
+- Nach einem Update meldet sich Nexlori kurz; „Was ist neu?“ zeigt die Änderungen auch offline unter `nexlori://whats-new`.
+- Neue Builds derselben Version bekommen eine Build-Nummer und erreichen dadurch auch bestehende Installationen.
+
+### Neu
+- Downloads zeigen Fortschritt, Ergebnis, Abbrechen und „Ordner öffnen“ direkt im Fenster.
+- Geschlossene Tabs mit Strg+Umschalt+T zurückholen, mit Strg+Tab wechseln, per Mittelklick schließen.
+- Einstellung „Offene Tabs beim nächsten Start wiederherstellen“ (standardmäßig aus).
+
+### Behoben
+- Möglicher Absturz, weil ein anwendungsweiter Ereignisfilter auch interne Chromium-Objekte bearbeitete.
+- Beenden während eines laufenden Update-Downloads bricht den Download jetzt sauber ab.
+- Farbkanten in der Titelleiste neben den Tabs und schief sitzende Symbole in der Adressleiste.
+
 ## 1.5.1 – Sicherer Website-Schutz und Python-Updates
 
 ### Behoben und verbessert

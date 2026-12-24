@@ -54,6 +54,7 @@ class Settings:
     )
     auto_update_check: bool = True
     auto_update_install: bool = True  # geprüfte Updates im Hintergrund laden und beim Beenden installieren
+    restore_session: bool = False  # offene Tabs bei jedem Start wiederherstellen (nach Updates immer)
     adblock_enabled: bool = True  # Nexlori Shield: eingebauter Werbe- und Trackerblocker
     adblock_cosmetic: bool = True  # Werbeflächen per CSS ausblenden, YouTube-Werbung überspringen
     adblock_allowlist: list[str] = field(default_factory=list)  # Websites, auf denen Shield pausiert
@@ -115,7 +116,7 @@ class Settings:
             out.append("toolbar_visible_icons: ungültige oder doppelte Icons")
         for field_name in (
             "auto_update_check", "auto_update_install", "memory_saver", "ubol_enabled", "allow_web_popups",
-            "background_on_close", "block_nsfw", "adblock_enabled", "adblock_cosmetic",
+            "background_on_close", "restore_session", "block_nsfw", "adblock_enabled", "adblock_cosmetic",
         ):
             if not isinstance(getattr(self, field_name), bool):
                 out.append(f"{field_name}: true oder false erwartet")

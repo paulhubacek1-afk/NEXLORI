@@ -202,3 +202,121 @@ def test_accent_line_timer_follows_visibility_and_pause(app):
     line.set_flow(False)
     assert not line._timer.isActive()
     line.hide()
+
+
+# ------------------------------------------------------------------ Animationen und Hinweise (1.6)
+def _wait(ms):
+    from PySide6.QtCore import QEventLoop, QTimer
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+def test_tab_indicator_glides_and_spinner_only_runs_while_loading(app):
+    strip = TabStrip()
+    pages = [QWidget(), QWidget()]
+    for page in pages:
+        strip.addTab(page, "Tab")
+    strip.set_look(BUILTIN_THEMES["dunkel"], Motion("full"))
+    strip.bar.resize(500, 40)
+    strip.bar.show()
+    _wait(60)
+    start = strip.bar.indicator_rect().left()
+    strip.setCurrentIndex(1)
+    _wait(60)
+    target = strip.bar.tabRect(1).left()
+    assert start < strip.bar.indicator_rect().left() < target
+    _wait(400)
+    assert strip.bar.indicator_rect().left() == target
+
+    assert not strip._spinner.isActive()
+    strip.set_loading(pages[0], True)
+    assert strip._spinner.isActive() and not strip.bar.tabIcon(0).isNull()
+    strip.removeTab(0)                         # ein ladender Tab wird geschlossen
+    assert not strip._spinner.isActive() and not strip._loading
+    strip.set_look(BUILTIN_THEMES["dunkel"], Motion("reduced"))
+    strip.set_loading(pages[1], True)
+    assert not strip._spinner.isActive()       # reduziert: ruhender Ring statt Dauerbewegung
+    strip.bar.close()
+
+
+def test_motion_button_effects_end_in_rest_state(app):
+    from nexlori.animations import MotionButton
+    button = MotionButton()
+    button.setText("⟳")
+    button.resize(40, 40)
+    button.show()
+    button.set_look(BUILTIN_THEMES["dunkel"], Motion("full"))
+    button.spin()
+    button.pop()
+    button.pulse()
+    _wait(80)
+    assert button._angle > 0 and button._scale > 1
+    button.grab()
+    button.set_look(BUILTIN_THEMES["dunkel"], Motion("off"))
+    button.spin()
+    button.pop()
+    button.pulse()
+    assert button._angle == 0 and abs(button._scale - 1) < 1e-6 and button._pulse < 1e-6
+    button.close()
+
+
+def test_slide_visible_leaves_no_height_limit(app):
+    from PySide6.QtWidgets import QLabel, QVBoxLayout
+    from nexlori.animations import slide_visible
+    root = QWidget()
+    layout = QVBoxLayout(root)
+    bar = QLabel("Suche")
+    layout.addWidget(bar)
+    layout.addWidget(QLabel("Rest"), 1)
+    bar.hide()
+    root.show()
+    slide_visible(bar, True, Motion("full"))
+    slide_visible(bar, False, Motion("full"))  # schnell hintereinander
+    slide_visible(bar, True, Motion("full"))
+    _wait(400)
+    assert bar.isVisible() and bar.maximumHeight() == 16777215
+    slide_visible(bar, False, Motion("off"))
+    assert not bar.isVisible()
+    root.close()
+
+
+def test_toasts_stack_update_and_expire(app):
+    from nexlori.toasts import MAX_TOASTS, ToastHost
+    window = QWidget()
+    window.resize(900, 700)
+    anchor = QWidget(window)
+    anchor.setGeometry(0, 100, 900, 600)
+    window.show()
+    host = ToastHost(window, anchor)
+    host.set_look(BUILTIN_THEMES["dunkel"], Motion("off"))
+    clicked = []
+    first = host.show("<b>datei</b>.zip", "lädt", progress=10, timeout_ms=0)
+    second = host.show("Fertig", action=("Öffnen", lambda: clicked.append(1)), timeout_ms=60)
+    assert first.title.textFormat().name == "PlainText"
+    assert first.geometry().bottom() < second.geometry().top()
+    assert window.rect().contains(first.geometry()) and window.rect().contains(second.geometry())
+    second.action.click()
+    assert clicked == [1] and host.toasts == [first]
+    host.show("Kurz", timeout_ms=40)
+    _wait(120)
+    assert host.toasts == [first]
+    for index in range(MAX_TOASTS + 2):
+        host.show(str(index), timeout_ms=0)
+    assert len(host.toasts) == MAX_TOASTS
+    window.close()
+
+
+def test_update_center_offers_the_right_step(app):
+    from nexlori.update_ui import STATES, UpdateCenter
+    center = UpdateCenter()
+    center.set_look(BUILTIN_THEMES["dunkel"], Motion("full"))
+    center.show()
+    for state in STATES:
+        center.render_state(state, state, "", button="" if state in ("checking", "downloading") else "Weiter",
+                            percent=40, notes="- neu")
+        center.grab()
+        assert center.button.isVisible() == (state not in ("checking", "downloading"))
+        assert center.notes.isVisible() == (state in ("available", "downloading", "ready"))
+        assert center.ring._timer.isActive() == (state == "checking")
+    center.close()

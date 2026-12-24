@@ -11,6 +11,7 @@ import platform
 import re
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -68,12 +69,15 @@ from PySide6.QtWebChannel import QWebChannel
 from . import __version__
 from .browser import compatible_webengine_user_agent, normalize_input
 from .core.settings import Settings, canonical_search_url, default_settings_path
-from .animations import AccentLine, Motion, animate_progress, cascade_in, crossfade
+from .animations import (
+    AccentLine, Motion, MotionButton, ShimmerBar, animate_progress, cascade_in, crossfade, ring_pixmap, slide_visible,
+)
 from .core.adblock import (
     FILTER_LISTS, AdBlocker, FilterListError, FilterListStore, build_cosmetic_script, download_filter_list, host_of,
 )
 from .core.builtin_addons import ADDONS, build_addons_script, is_enabled, reader_script
 from .core.privacy import strip_tracking_params, tabs_to_sleep, upgrade_to_https
+from .core.session import SESSION_FILE, is_restorable, save_session, take_session
 from .core.theme_shop import ShopError, ThemeStore, default_theme_dir
 from .core.themes import (
     BUILTIN_THEMES, Theme, all_themes, combine_themes, get_theme, installed_theme_names, is_known_theme,
@@ -81,6 +85,7 @@ from .core.themes import (
 )
 from .links import DISCORD_URL, FEEDBACK_EMAIL, REPOSITORY_URL
 from .tabstrip import TabStrip
+from .toasts import ToastHost
 from .titlebar import DialogThemer, ResizeFrame, TitleBar, apply_native_titlebar_colors
 from .web_safety import addons_page_html, error_page_html, home_network_page_html, is_nsfw_url, normalize_home_target
 from .extension_utils import (
@@ -92,9 +97,12 @@ from .extension_utils import (
 from .page_theme import build_page_theme_script
 from .start_page import build_start_page as _start_page
 from .game_page import game_page_html
+from .update_ui import UpdateCenter
+from .whats_new import whats_new_page_html
 from .updater import (
-    PERIODIC_CHECK_SECONDS, RELEASES_PAGE, can_self_update, discard_pending_update, installer_download_url,
-    pending_update, start_windows_self_update,
+    PERIODIC_CHECK_SECONDS, RELEASES_PAGE, RETRY_CHECK_SECONDS, can_self_update, describe_last_check,
+    installer_download_url, pending_update, read_update_state, start_windows_self_update, was_updated,
+    write_update_state,
 )
 
 APP_NAME = "Nexlori"
@@ -261,6 +269,8 @@ class AddressBar(QLineEdit):
 class UpdateWorker(QThread):
     """Runs update network requests away from the browser UI thread."""
 
+    progress = Signal(int)  # Prozent
+
     def __init__(self, task: str, *, release: dict | None = None, update_dir: Path | None = None, parent=None):
         super().__init__(parent)
         self.task = task
@@ -276,12 +286,21 @@ class UpdateWorker(QThread):
             elif self.task == "download":
                 if not self.release or self.update_dir is None:
                     raise RuntimeError("Update-Informationen fehlen.")
-                self.result_data["path"] = str(download_verified_update(self.release, self.update_dir))
+                self._percent = -1
+                self.result_data["path"] = str(download_verified_update(
+                    self.release, self.update_dir, progress=self._report, should_stop=self.isInterruptionRequested,
+                ))
                 self.result_data["release"] = self.release
             else:
                 raise RuntimeError("Unbekannte Update-Aktion.")
         except Exception as exc:  # noqa: BLE001
             self.result_data["error"] = str(exc)
+
+    def _report(self, done: int, total: int) -> None:
+        percent = min(100, done * 100 // total) if total else 0
+        if percent != self._percent:  # höchstens 100 Meldungen statt einer pro Datenblock
+            self._percent = percent
+            self.progress.emit(percent)
 
 
 class ShieldInterceptor(QWebEngineUrlRequestInterceptor):
@@ -395,6 +414,10 @@ class NexloriWindow(QMainWindow):
                 | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowSystemMenuHint
             )
         self.motion = Motion(settings.animations)
+        self._existing_profile = settings_path.exists()
+        self.session_path = settings_path.parent / SESSION_FILE
+        self._relaunching = False
+        self._closed_tabs: list[dict[str, str]] = []
         self.theme_store = ThemeStore(default_theme_dir(settings_path))
         self.theme_store.load_into_registry()
         self._html_fullscreen = False
@@ -444,6 +467,8 @@ class NexloriWindow(QMainWindow):
         self.update_dir = settings_path.parent / "updates"
         self._pending_update: dict | None = None
         self._applying_update = False
+        self._update_view: dict = {"state": "idle"}
+        self._update_center: UpdateCenter | None = None
         self._page_theme_script = None
         self._refresh_page_theme_script()
         self._refresh_addons_script()
@@ -465,9 +490,11 @@ class NexloriWindow(QMainWindow):
         self._bind_shortcuts()
         self._start_tab_sleep_timer()
         self._refresh_shield_button()
-        view = self.new_tab(start_page=start_url is None, activate=True)
-        if start_url:
-            self.navigate_view(view, start_url)
+        restored = self._restore_session()
+        if start_url or not restored:
+            view = self.new_tab(start_page=start_url is None, activate=True)
+            if start_url:
+                self.navigate_view(view, start_url)
         # Netzwerk-/Erweiterungsarbeit verzögert starten, damit das Browserfenster zuerst bedienbar ist.
         QTimer.singleShot(1500, self._load_shield_lists)
         QTimer.singleShot(4000, self._restore_pending_update)
@@ -481,10 +508,12 @@ class NexloriWindow(QMainWindow):
         self._shield_timer.start()
         if self.settings.auto_update_check:
             QTimer.singleShot(10000, self._start_silent_update_check)
+        if not self_test:
+            QTimer.singleShot(1800, self._announce_new_version)
 
     def _render_start_page(self) -> str:
         """Build the start page with the latest saved bookmarks."""
-        return _start_page(self.theme, self.settings.search_url, bookmarks=self.bookmarks)
+        return _start_page(self.theme, self.settings.search_url, bookmarks=self.bookmarks, motion=self.motion.mode)
 
     def _setup_tray(self) -> None:
         """Keep Nexlori available from the Windows notification area while its window is hidden."""
@@ -545,7 +574,7 @@ class NexloriWindow(QMainWindow):
         tab_row.setContentsMargins(7, 5, 7, 0)
         tab_row.setSpacing(6)
         # The tab-opening control stays on the left; the right side contains tabs only.
-        self.new_tab_button = QToolButton(root)
+        self.new_tab_button = MotionButton(root)
         self.new_tab_button.setText("+")
         self.new_tab_button.setToolTip("Neuer Tab (Strg+T)")
         self.new_tab_button.setObjectName("newTabButton")
@@ -602,7 +631,7 @@ class NexloriWindow(QMainWindow):
 
         self.bookmark_button = self._tool("☆", "Lesezeichen hinzufügen/entfernen", self.toggle_bookmark)
         nav.addWidget(self.bookmark_button)
-        self.shield_button = QToolButton(toolbar)
+        self.shield_button = MotionButton(toolbar)
         self.shield_button.setObjectName("shieldButton")
         self.shield_button.setToolTip("Nexlori Shield – Werbe- und Trackerblocker")
         self.shield_button.setAutoRaise(True)
@@ -612,7 +641,7 @@ class NexloriWindow(QMainWindow):
         nav.addWidget(self.shield_button)
         self.music_button = self._tool("♫", "Spotify Mini-Player", self.show_spotify_popup)
         nav.addWidget(self.music_button)
-        self.page_theme_button = QToolButton(toolbar)
+        self.page_theme_button = MotionButton(toolbar)
         self.page_theme_button.setText("Aa")
         self.page_theme_button.setToolTip("Webseite an das aktive Theme anpassen")
         self.page_theme_button.setCheckable(True)
@@ -623,7 +652,7 @@ class NexloriWindow(QMainWindow):
 
         self.theme_button = self._tool("✦", "Theme auswählen", self.show_theme_menu)
         nav.addWidget(self.theme_button)
-        self.update_button = QToolButton(toolbar)
+        self.update_button = MotionButton(toolbar)
         self.update_button.setObjectName("updateButton")
         self.update_button.setAutoRaise(True)
         self.update_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -662,7 +691,7 @@ class NexloriWindow(QMainWindow):
         self.find_bar.hide()
         outer.addWidget(self.find_bar)
 
-        self.progress = QProgressBar(root)
+        self.progress = ShimmerBar(root)
         self.progress.setObjectName("loadProgress")
         self.progress.setRange(0, 100)
         self.progress.setTextVisible(False)
@@ -682,6 +711,7 @@ class NexloriWindow(QMainWindow):
             self.setCentralWidget(self.resize_frame)
         else:
             self.setCentralWidget(root)
+        self.toasts = ToastHost(self, self.tabs.stack)
         self.statusBar().showMessage("Nexlori · Chromium-WebEngine")
         self._apply_toolbar_preferences()
         self._build_theme_menu()
@@ -693,7 +723,7 @@ class NexloriWindow(QMainWindow):
         return bar if bar is not None else super().statusBar()
 
     def _tool(self, label: str, tip: str, callback) -> QToolButton:
-        button = QToolButton(self)
+        button = MotionButton(self)
         button.setText(label)
         button.setToolTip(tip)
         button.setAutoRaise(True)
@@ -993,6 +1023,7 @@ class NexloriWindow(QMainWindow):
     def _build_more_menu(self) -> None:
         self.more_menu = QMenu(self)
         self.more_menu.addAction("Neuer Tab", self.new_tab, QKeySequence("Ctrl+T"))
+        self.more_menu.addAction("Geschlossenen Tab wieder öffnen", self.reopen_closed_tab, QKeySequence("Ctrl+Shift+T"))
         self.more_menu.addAction("Lesezeichen", self.show_bookmarks_menu, QKeySequence("Ctrl+Shift+B"))
         self.more_menu.addAction("Verlauf dieser Sitzung", self.show_history_menu)
         self.more_menu.addSeparator()
@@ -1013,7 +1044,7 @@ class NexloriWindow(QMainWindow):
         self.more_menu.addAction("Downloads-Ordner öffnen", self.open_download_folder)
         self.more_menu.addAction("Webseite neu laden", self.reload_current, QKeySequence("F5"))
         self.more_menu.addAction("Theme auswählen", self.show_theme_menu)
-        self.more_menu.addAction("Nach Updates suchen", self.check_for_updates)
+        self.more_menu.addAction("Update-Center …", self.check_for_updates)
         self.install_update_action = self.more_menu.addAction("Update installieren und neu starten", lambda: self.apply_pending_update(relaunch=True))
         self.install_update_action.setVisible(False)
         self.more_menu.addSeparator()
@@ -1021,6 +1052,7 @@ class NexloriWindow(QMainWindow):
         self.more_menu.addAction("Feedback per E-Mail …", self.open_feedback_email)
         self.more_menu.addAction("Verbesserung auf GitHub melden …", self.open_feedback_github)
         self.more_menu.addSeparator()
+        self.more_menu.addAction("Was ist neu?", self.show_whats_new)
         self.more_menu.addAction("Über Nexlori", self.show_about)
         self.more_menu.addAction("Beenden", self.quit_application)
         self._refresh_tools_menu()
@@ -1029,6 +1061,9 @@ class NexloriWindow(QMainWindow):
         shortcuts = (
             ("Ctrl+T", lambda: self.new_tab()),
             ("Ctrl+W", lambda: self.close_tab(self.tabs.currentIndex())),
+            ("Ctrl+Shift+T", self.reopen_closed_tab),
+            ("Ctrl+Tab", lambda: self._cycle_tab(1)),
+            ("Ctrl+Shift+Tab", lambda: self._cycle_tab(-1)),
             ("Ctrl+L", self.focus_address),
             ("Alt+D", self.focus_address),
             ("F6", self.focus_address),
@@ -1082,11 +1117,12 @@ QToolButton#titleCloseButton:hover {{ background:#E81123; color:#FFFFFF; }}
 QTabBar {{ background:{theme.surface}; }}
 QTabBar::tab {{ background:{theme.surface}; color:{theme.fg}; border:1px solid transparent;
  border-top-left-radius:9px; border-top-right-radius:9px; padding:5px 9px; margin-right:2px; min-width:68px; max-height:30px; }}
-QTabBar::tab:selected {{ background:{theme.bg}; border-color:{theme.surface}; border-bottom:2px solid {theme.accent}; }}
+QTabBar::tab:selected {{ background:{theme.bg}; border-color:{theme.surface}; }}
 QTabBar::tab:hover {{ background:{theme.bg}; }}
 QToolButton {{ color:{theme.fg}; background:transparent; border:0; border-radius:12px; min-width:{icon_px + 16}px; min-height:{icon_px + 16}px; padding:3px; font-size:{icon_px}px; }}
 QToolButton:hover {{ background:{theme.surface}; }}
 QToolButton:pressed, QToolButton:checked {{ background:{theme.surface}; color:{theme.accent}; }}
+MotionButton:hover, MotionButton:pressed, MotionButton:checked {{ background:transparent; }}
 QToolButton#newTabButton {{ font-size:{icon_px + 3}px; min-width:{icon_px + 18}px; min-height:{icon_px + 18}px; }}
 QLineEdit {{ background:{theme.surface}; color:{theme.fg}; selection-background-color:{theme.accent}; selection-color:{theme.bg}; border:1px solid {theme.surface}; border-radius:16px; padding:9px 15px; }}
 QLineEdit:focus {{ border:1px solid {theme.accent}; }}
@@ -1100,6 +1136,14 @@ QProgressBar#loadProgress::chunk {{ background:{theme.accent}; }}
 QStatusBar {{ background:{theme.surface}; color:{theme.fg}; }}
 QStatusBar::item {{ border:0; }}
 QLabel {{ background:transparent; }}
+QFrame#toast {{ background:{theme.surface}; border:1px solid {theme.accent}; border-radius:14px; }}
+QLabel#toastTitle {{ font-weight:700; }}
+QToolButton#toastClose {{ min-width:22px; min-height:22px; max-width:22px; max-height:22px; padding:0; font-size:15px; border-radius:11px; }}
+QToolButton#toastClose:hover {{ background:{theme.bg}; }}
+QFrame#toast QPushButton, QPushButton#primaryButton {{ background:{theme.accent}; color:{theme.bg}; border:0; padding:6px 14px; font-weight:700; }}
+QPushButton#primaryButton {{ padding:7px 16px; }}
+QLineEdit QToolButton {{ min-width:0; min-height:0; padding:0; background:transparent; }}
+QTextBrowser {{ background:{theme.surface}; color:{theme.fg}; border:0; border-radius:12px; padding:8px; }}
 QPushButton {{ background:{theme.surface}; color:{theme.fg}; border:1px solid {theme.surface}; border-radius:10px; padding:7px 16px; }}
 QPushButton:hover {{ border-color:{theme.accent}; }}
 QPushButton:pressed {{ background:{theme.bg}; }}
@@ -1120,6 +1164,7 @@ QPushButton:disabled {{ color:{muted}; }}
         app = QApplication.instance()
         if app is not None:
             app.setPalette(palette)  # Dialoge und Menüs sind eigene Fenster und erben die Fensterpalette nicht
+        self._apply_motion_look()
         self.accent_line.set_theme(theme)
         self.accent_line.set_flow(self.motion.continuous and self.isVisible())
         self.statusBar().setStyleSheet(f"QStatusBar {{ background:{theme.surface}; color:{theme.fg}; }}")
@@ -1140,6 +1185,18 @@ QPushButton:disabled {{ color:{muted}; }}
             pass
         if not self.custom_titlebar and self.isVisible():
             apply_native_titlebar_colors(self, theme)
+
+    def _apply_motion_look(self) -> None:
+        """Gibt Theme-Farben und Animationsstufe an alle selbst gezeichneten Elemente weiter."""
+        for button in self.findChildren(MotionButton):
+            button.set_look(self.theme, self.motion)
+        self.tabs.set_look(self.theme, self.motion)
+        self.progress.set_look(self.theme, self.motion)
+        self.toasts.set_look(self.theme, self.motion)
+        if self._update_center is not None:
+            self._update_center.set_look(self.theme, self.motion)
+        if hasattr(self, "install_update_action"):  # beim Fensteraufbau entsteht das Menü erst danach
+            self._show_update_view()
 
     def _write_tab_close_icons(self, theme: Theme) -> tuple[str, str] | None:
         """Zeichnet die Schließen-Symbole der Tabs in Theme-Farben und gibt (normal, hover) als Pfade zurück."""
@@ -1333,6 +1390,7 @@ QPushButton:disabled {{ color:{muted}; }}
         view.page().setBackgroundColor(self._qt_color(self.theme.bg))
         view.titleChanged.connect(lambda title, w=view: self._update_tab_title(w, title))
         view.urlChanged.connect(lambda url, w=view: self._on_url_changed(w, url))
+        view.iconChanged.connect(lambda icon, w=view: self._on_icon_changed(w, icon))
         view.loadStarted.connect(lambda w=view: self._load_started(w))
         view.loadProgress.connect(lambda value, w=view: self._load_progress(w, value))
         view.loadFinished.connect(lambda ok, w=view: self._load_finished(w, ok))
@@ -1360,6 +1418,82 @@ QPushButton:disabled {{ color:{muted}; }}
             self.focus_address()
         return view
 
+    def _on_icon_changed(self, view: QWebEngineView, icon: QIcon) -> None:
+        internal = getattr(view, "_nexlori_start", False) or getattr(view, "_nexlori_internal", None)
+        self.tabs.set_page_icon(view, self.windowIcon() if internal or icon.isNull() else icon)
+
+    def _tab_record(self, view: QWebEngineView) -> dict[str, str] | None:
+        """Adresse und Titel eines Tabs, sofern er sich später wieder öffnen lässt."""
+        url = getattr(view, "_nexlori_deferred", None) or getattr(view, "_nexlori_internal", None) or view.url().toString()
+        if not is_restorable(url):
+            return None
+        title = getattr(view, "_nexlori_deferred_title", "") or view.title() or url
+        return {"url": url, "title": title}
+
+    def _open_record(self, record: dict[str, str], *, activate: bool) -> QWebEngineView:
+        """Öffnet einen gemerkten Tab. Hintergrund-Tabs laden erst beim ersten Anklicken (spart RAM und Daten)."""
+        view = self.new_tab(start_page=False, activate=False)
+        view._nexlori_deferred = record["url"]
+        view._nexlori_deferred_title = record["title"]
+        title = record["title"] or record["url"]
+        index = self.tabs.indexOf(view)
+        self.tabs.setTabText(index, title[:26] + ("…" if len(title) > 26 else ""))
+        if activate:
+            self.tabs.setCurrentIndex(index)
+            self._load_deferred(view)
+        return view
+
+    def _load_deferred(self, view: QWebEngineView) -> None:
+        url = getattr(view, "_nexlori_deferred", None)
+        if not url:
+            return
+        view._nexlori_deferred = None
+        view._nexlori_deferred_title = ""
+        if url.startswith("nexlori://"):
+            self._show_internal_page(view, url)
+        else:
+            self.navigate_view(view, url)
+
+    def _restore_session(self) -> bool:
+        session = take_session(self.session_path)
+        if session is None:
+            return False
+        views = [self._open_record(tab, activate=False) for tab in session["tabs"]]
+        active = views[session["active"]]
+        self.tabs.setCurrentIndex(self.tabs.indexOf(active))
+        self._load_deferred(active)
+        return True
+
+    def _store_session(self) -> None:
+        """Nach einem Update-Neustart immer, sonst nur auf Wunsch; andernfalls bleibt nichts zurück."""
+        try:
+            if not (self._relaunching or self.settings.restore_session):
+                self.session_path.unlink(missing_ok=True)
+                return
+            records, active = [], 0
+            for index in range(self.tabs.count()):
+                view = self.tabs.widget(index)
+                record = self._tab_record(view) if isinstance(view, QWebEngineView) else None
+                if record is None:
+                    continue
+                if index == self.tabs.currentIndex():
+                    active = len(records)
+                records.append(record)
+            save_session(self.session_path, records, active)
+        except OSError:
+            pass  # das Beenden darf daran nicht scheitern
+
+    def reopen_closed_tab(self) -> None:
+        if not self._closed_tabs:
+            self.statusBar().showMessage("Es gibt keinen geschlossenen Tab zum Wiederherstellen.", 2500)
+            return
+        self._open_record(self._closed_tabs.pop(), activate=True)
+
+    def _cycle_tab(self, step: int) -> None:
+        count = self.tabs.count()
+        if count > 1:
+            self.tabs.setCurrentIndex((self.tabs.currentIndex() + step) % count)
+
     def current_view(self) -> QWebEngineView | None:
         view = self.tabs.currentWidget()
         return view if isinstance(view, QWebEngineView) else None
@@ -1370,6 +1504,9 @@ QPushButton:disabled {{ color:{muted}; }}
         widget = self.tabs.widget(index)
         if self._html_fullscreen:
             self._set_html_fullscreen(False)
+        record = self._tab_record(widget) if isinstance(widget, QWebEngineView) else None
+        if record is not None:
+            self._closed_tabs = [*self._closed_tabs, record][-20:]
         self.tabs.removeTab(index)
         if widget:
             self._tab_activity.pop(widget, None)
@@ -1392,6 +1529,7 @@ QPushButton:disabled {{ color:{muted}; }}
         if view:
             self._tab_activity[view] = now
             self._wake_view(view)
+            self._load_deferred(view)
             self._on_url_changed(view, view.url())
             self._update_bookmark_button()
             self.setWindowTitle(f"{view.title()} — Nexlori" if view.title() else "Nexlori")
@@ -1399,8 +1537,8 @@ QPushButton:disabled {{ color:{muted}; }}
 
     def _update_tab_title(self, view: QWebEngineView, title: str) -> None:
         index = self.tabs.indexOf(view)
-        if index < 0:
-            return
+        if index < 0 or getattr(view, "_nexlori_deferred", None):
+            return  # wiederhergestellte Tabs behalten ihren Titel, bis sie wirklich laden
         title = title.strip() or ("Nexlori · Startseite" if getattr(view, "_nexlori_start", False) else "Neuer Tab")
         self.tabs.setTabText(index, title[:26] + ("…" if len(title) > 26 else ""))
         if index == self.tabs.currentIndex():
@@ -1433,6 +1571,7 @@ QPushButton:disabled {{ color:{muted}; }}
 
     def _load_started(self, view: QWebEngineView) -> None:
         view._nexlori_loading = True
+        self.tabs.set_loading(view, True)
         if view is self.current_view():
             self.progress.setValue(0)
             self.progress.show()
@@ -1450,6 +1589,8 @@ QPushButton:disabled {{ color:{muted}; }}
 
     def _load_finished(self, view: QWebEngineView, ok: bool) -> None:
         view._nexlori_loading = False
+        self.tabs.set_loading(view, False)
+        self._on_icon_changed(view, view.icon())
         page = view.page()
         origin = getattr(page, "_https_origin", None)
         if origin and view.url().scheme().lower() == "https":
@@ -1473,6 +1614,8 @@ QPushButton:disabled {{ color:{muted}; }}
         """Keep Nexlori open when a Chromium renderer process crashes or is killed."""
         if self.tabs.indexOf(view) < 0 or self._closing:
             return
+        view._nexlori_loading = False
+        self.tabs.set_loading(view, False)
         self.progress.hide()
         status_name = getattr(status, "name", str(status))
         self.statusBar().showMessage(
@@ -1549,6 +1692,7 @@ QPushButton:disabled {{ color:{muted}; }}
         view = self.current_view()
         if view is None:
             return
+        self.reload_button.spin()
         if getattr(view, "_nexlori_internal", None) and view.url().toString() == "about:blank":
             self._show_internal_page(view, view._nexlori_internal)
         elif getattr(view, "_nexlori_start", False) and view.url().toString() == "about:blank":
@@ -1619,7 +1763,7 @@ QPushButton:disabled {{ color:{muted}; }}
         self.address.selectAll()
 
     def show_find(self) -> None:
-        self.find_bar.show()
+        slide_visible(self.find_bar, True, self.motion)
         self.find_input.setFocus()
         self.find_input.selectAll()
 
@@ -1627,7 +1771,7 @@ QPushButton:disabled {{ color:{muted}; }}
         view = self.current_view()
         if view:
             view.findText("")
-        self.find_bar.hide()
+        slide_visible(self.find_bar, False, self.motion)
         if view:
             view.setFocus()
 
@@ -1672,6 +1816,7 @@ QPushButton:disabled {{ color:{muted}; }}
         self._refresh_suggestions()
         self._refresh_open_start_pages()
         self._update_bookmark_button()
+        self.bookmark_button.pop()
         self.statusBar().showMessage(message, 2200)
 
     def _update_bookmark_button(self) -> None:
@@ -1748,8 +1893,49 @@ QPushButton:disabled {{ color:{muted}; }}
         target.parent.mkdir(parents=True, exist_ok=True)
         download.setDownloadDirectory(str(target.parent))
         download.setDownloadFileName(target.name)
+        self._track_download(download, target)
         download.accept()
-        self.statusBar().showMessage(f"Download gestartet: {target.name}", 3500)
+
+    def _track_download(self, download: QWebEngineDownloadRequest, target: Path) -> None:
+        """Zeigt Fortschritt und Ergebnis eines Downloads als Hinweiskarte."""
+        states = QWebEngineDownloadRequest.DownloadState
+        card = {"toast": self.toasts.show(target.name, "Download gestartet …", progress=0, timeout_ms=0), "percent": -1}
+        card["toast"].destroyed.connect(lambda: card.update(toast=None))
+
+        def progressed() -> None:
+            toast, total = card["toast"], download.totalBytes()
+            if toast is None or toast.closing or download.state() != states.DownloadInProgress:
+                return
+            percent = int(download.receivedBytes() * 100 / total) if total > 0 else 0
+            if percent == card["percent"] and total > 0:
+                return
+            card["percent"] = percent
+            received = download.receivedBytes() / 1048576
+            detail = f"{received:.1f} von {total / 1048576:.1f} MB" if total > 0 else f"{received:.1f} MB geladen"
+            toast.set_content(
+                target.name, detail.replace(".", ","), progress=percent, action=("Abbrechen", download.cancel), timeout_ms=0
+            )
+
+        def changed(state) -> None:
+            if self._closing or state not in (states.DownloadCompleted, states.DownloadInterrupted, states.DownloadCancelled):
+                return
+            if state == states.DownloadCompleted:
+                content, options = "Download fertig", {
+                    "action": ("Ordner öffnen", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.parent)))),
+                    "timeout_ms": 8000,
+                }
+            elif state == states.DownloadCancelled:
+                content, options = "Download abgebrochen", {"timeout_ms": 3500}
+            else:
+                content, options = f"Download fehlgeschlagen: {download.interruptReasonString()}", {"timeout_ms": 10000}
+            toast = card["toast"]
+            if toast is None or toast.closing:  # weggeklickt: das Ergebnis trotzdem melden
+                self.toasts.show(target.name, content, **options)
+            else:
+                toast.set_content(target.name, content, **options)
+
+        download.receivedBytesChanged.connect(progressed)
+        download.stateChanged.connect(changed)
 
     def open_download_folder(self) -> None:
         path = Path.home() / "Downloads"
@@ -1872,6 +2058,11 @@ QPushButton:disabled {{ color:{muted}; }}
         auto_install.setChecked(self.settings.auto_update_install)
         auto_install.setEnabled(updates.isChecked())
         updates.toggled.connect(auto_install.setEnabled)
+        update_center = QPushButton("Update-Center öffnen …", dialog)
+        update_center.clicked.connect(lambda: (dialog.accept(), QTimer.singleShot(0, self.check_for_updates)))
+        restore_session = QCheckBox("Offene Tabs beim nächsten Start wiederherstellen", dialog)
+        restore_session.setChecked(self.settings.restore_session)
+        restore_session.setToolTip("Nach einem Update-Neustart kommen deine Tabs immer zurück, auch ohne diese Option.")
         popups = QCheckBox("Website-Pop-ups und neue Fenster erlauben", dialog)
         popups.setChecked(self.settings.allow_web_popups)
         background = QCheckBox("Beim Schließen in den Infobereich minimieren (Nexlori bleibt aktiv)", dialog)
@@ -1916,6 +2107,8 @@ QPushButton:disabled {{ color:{muted}; }}
         form.addRow("", shield_cosmetic)
         form.addRow("Updates", updates)
         form.addRow("", auto_install)
+        form.addRow("", update_center)
+        form.addRow("Sitzung", restore_session)
         form.addRow("Pop-ups", popups)
         form.addRow("Hintergrundbetrieb", background)
         form.addRow("Standard-Zoom", zoom)
@@ -1950,6 +2143,7 @@ QPushButton:disabled {{ color:{muted}; }}
         self.settings.adapt_page_theme = theme_css.isChecked()
         self.settings.auto_update_check = updates.isChecked()
         self.settings.auto_update_install = auto_install.isChecked()
+        self.settings.restore_session = restore_session.isChecked()
         shield_changed = (
             shield.isChecked() != self.settings.adblock_enabled
             or shield_cosmetic.isChecked() != self.settings.adblock_cosmetic
@@ -1969,6 +2163,7 @@ QPushButton:disabled {{ color:{muted}; }}
         self.settings.search_url = canonical_search_url(str(search_engine.currentData()))
         self.settings.animations = str(animations.currentData())
         self.motion = Motion(self.settings.animations)
+        self._apply_motion_look()
         self.accent_line.set_flow(self.motion.continuous)
         titlebar_changed = titlebar.isChecked() != self.settings.custom_titlebar
         self.settings.custom_titlebar = titlebar.isChecked()
@@ -2324,6 +2519,8 @@ QPushButton:disabled {{ color:{muted}; }}
     def _start_silent_update_check(self) -> None:
         if self._pending_update is not None:
             return  # ein geprüftes Update wartet bereits auf die Installation
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
         self._silent_update_check = True
         self._start_update_worker("check")
 
@@ -2332,30 +2529,96 @@ QPushButton:disabled {{ color:{muted}; }}
         if self.settings.auto_update_check and not self._closing:
             self._start_silent_update_check()
 
+    def show_update_center(self) -> None:
+        if self._update_center is None:
+            self._update_center = UpdateCenter(self)
+            self._update_center.primary.connect(self._on_update_primary)
+            self._update_center.whats_new.connect(lambda: (self._update_center.close(), self.show_whats_new()))
+            self._update_center.set_look(self.theme, self.motion)
+        self._show_update_view()
+        self._update_center.show()
+        self._update_center.raise_()
+        self._update_center.activateWindow()
+
     def check_for_updates(self) -> None:
-        if self._pending_update is not None:
-            self._offer_restart_for_update(self._pending_update, interactive=True)
+        """Öffnet das Update-Center und sucht, falls nicht schon etwas läuft oder bereitliegt."""
+        self.show_update_center()
+        if self._pending_update is not None or (self._update_worker is not None and self._update_worker.isRunning()):
+            self._silent_update_check = False
             return
         self._silent_update_check = False
         self._start_update_worker("check")
 
+    def _set_update_view(self, state: str, **values) -> None:
+        self._update_view = {**self._update_view, "error": "", **values, "state": state}
+        self._show_update_view()
+
+    def _show_update_view(self) -> None:
+        """Ein Zustand, zwei Anzeigen: Knopf in der Browserleiste und Update-Center."""
+        view = self._update_view
+        state, percent = view["state"], int(view.get("percent") or 0)
+        version = str(view.get("version") or "")
+        if state == "downloading":
+            self.update_button.setIcon(QIcon(ring_pixmap(24, self.theme.accent, start=0, span=360 * percent / 100)))
+            self.update_button.setText(f" {percent} %")
+            self.update_button.setToolTip(f"Nexlori {version} wird im Hintergrund geladen")
+        elif state in ("ready", "available"):
+            self.update_button.setIcon(_line_icon("update", self.theme.accent))
+            self.update_button.setText(f"Update {version}")
+            self.update_button.setToolTip(
+                f"Nexlori {version} ist heruntergeladen und geprüft. Klicken für den Neustart."
+                if state == "ready" else f"Nexlori {version} ist verfügbar"
+            )
+        self.update_button.setVisible(state in ("downloading", "ready", "available"))
+        self.install_update_action.setVisible(state == "ready")
+        self.install_update_action.setText(f"Update {version} installieren und neu starten")
+        if self._update_center is None:
+            return
+        on_exit = (
+            " Sonst wird es beim nächsten Beenden installiert." if self.settings.auto_update_install else ""
+        )
+        texts = {
+            "idle": (f"Nexlori {APP_VERSION}", "Hier siehst du, ob eine neue Version bereitsteht.", "Nach Updates suchen"),
+            "checking": ("Suche nach Updates …", f"Du verwendest Nexlori {APP_VERSION}.", ""),
+            "current": ("Alles aktuell", f"Nexlori {APP_VERSION} ist die neueste Version.", "Erneut suchen"),
+            "available": (f"Nexlori {version} ist da", str(view.get("hint") or ""), str(view.get("button") or "Herunterladen")),
+            "downloading": (
+                f"Nexlori {version} wird geladen", "Du kannst normal weitersurfen. Danach wird die SHA-256-Prüfsumme geprüft.", "",
+            ),
+            "ready": (
+                f"Nexlori {version} ist bereit",
+                "Heruntergeladen und geprüft. Nach dem Neustart sind deine Tabs wieder da; Eingaben in Formularen gehen verloren."
+                + on_exit,
+                "Jetzt neu starten",
+            ),
+            "error": ("Das hat nicht geklappt", str(view.get("error") or "Unbekannter Fehler."), "Erneut versuchen"),
+        }
+        heading, detail, button = texts[state]
+        self._update_center.render_state(
+            state, heading, detail, button=button, percent=percent, notes=str(view.get("notes") or ""),
+            last_check=describe_last_check(read_update_state(self.update_dir).get("last_check", "")),
+        )
+
     def _start_update_worker(self, task: str, release: dict | None = None) -> None:
         if self._update_worker is not None and self._update_worker.isRunning():
-            if not self._silent_update_check:
-                self.statusBar().showMessage("Ein Update-Vorgang läuft bereits.", 3000)
             return
         worker = UpdateWorker(task, release=release, update_dir=self.update_dir, parent=self)
         worker.finished.connect(self._on_update_worker_finished)
+        worker.progress.connect(lambda percent: self._set_update_view("downloading", percent=percent))
         self._update_worker = worker
-        if not self._silent_update_check or task == "download":
-            self.statusBar().showMessage(
-                "Suche nach Nexlori-Updates …" if task == "check" else "Update wird im Hintergrund heruntergeladen und geprüft …",
-                5000,
+        if task == "download":
+            self._set_update_view(
+                "downloading", percent=0, version=str((release or {}).get("version") or ""),
+                notes=str((release or {}).get("body") or ""),
             )
+        elif not self._silent_update_check:
+            self._set_update_view("checking")
         worker.start()
 
     def _restore_pending_update(self) -> None:
         """Ein früher heruntergeladenes, geprüftes Update übernehmen (oder Reste aufräumen)."""
+        if self._closing or (self._update_worker is not None and self._update_worker.isRunning()):
+            return  # während eines laufenden Downloads nichts aufräumen
         try:
             pending = pending_update(self.update_dir, APP_VERSION)
         except OSError:
@@ -2366,40 +2629,42 @@ QPushButton:disabled {{ color:{muted}; }}
     def _set_pending_update(self, pending: dict, *, announce: bool) -> None:
         self._pending_update = pending
         version = pending.get("version", "")
-        self.update_button.setText(f"Update {version}")
-        self.update_button.setToolTip(
-            f"Nexlori {version} ist heruntergeladen und geprüft. Klicken, um jetzt neu zu starten. "
-            "Sonst wird das Update beim Beenden automatisch installiert."
-        )
-        self.update_button.setIcon(_line_icon("update", self.theme.accent))
-        self.update_button.show()
-        self.install_update_action.setText(f"Update {version} installieren und neu starten")
-        self.install_update_action.setVisible(True)
-        if announce:
-            self.statusBar().showMessage(f"Nexlori {version} ist bereit und wird beim Beenden installiert.", 8000)
-            if self.tray_icon is not None and self.tray_icon.isVisible() and not self.isVisible():
-                self.tray_icon.showMessage(
-                    "Nexlori-Update bereit",
-                    f"Version {version} wird beim nächsten Beenden automatisch installiert.",
-                    QSystemTrayIcon.MessageIcon.Information,
-                    5000,
-                )
+        self._set_update_view("ready", version=version)
+        self.update_button.pulse()
+        if not announce:
+            return
+        later = "Es wird beim nächsten Beenden automatisch installiert." if self.settings.auto_update_install else ""
+        if self.isVisible():
+            self.toasts.show(
+                f"Nexlori {version} ist bereit", later, action=("Jetzt neu starten", self.show_update_center),
+                timeout_ms=15000,
+            )
+        elif self.tray_icon is not None and self.tray_icon.isVisible():
+            self.tray_icon.showMessage(
+                "Nexlori-Update bereit", f"Version {version}. {later}", QSystemTrayIcon.MessageIcon.Information, 5000,
+            )
 
     def _on_update_button(self) -> None:
-        if self._pending_update is not None:
-            self._offer_restart_for_update(self._pending_update, interactive=True)
+        self.show_update_center()
 
-    def _offer_restart_for_update(self, pending: dict, *, interactive: bool) -> None:
-        answer = QMessageBox.question(
-            self, "Nexlori-Update bereit",
-            f"Nexlori {pending.get('version', '')} ist heruntergeladen und die SHA-256-Prüfsumme stimmt.\n\n"
-            "Jetzt neu starten und installieren? Deine Tabs werden geschlossen, Einstellungen und Lesezeichen bleiben erhalten.\n"
-            "Wählst du „Später“, wird das Update beim nächsten Beenden automatisch installiert.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if answer == QMessageBox.StandardButton.Yes:
+    def _on_update_primary(self) -> None:
+        """Der Hauptknopf im Update-Center macht immer den nächsten sinnvollen Schritt."""
+        state = self._update_view["state"]
+        release = self._update_view.get("release")
+        if state == "ready":
             self.apply_pending_update(relaunch=True)
+        elif state == "available" and release:
+            if can_self_update():
+                self._silent_update_check = False
+                self._start_update_worker("download", release)
+            else:
+                target = installer_download_url(release) if os.name == "nt" else None
+                QDesktopServices.openUrl(QUrl(target or str(release.get("url") or RELEASES_PAGE)))
+        elif self._pending_update is not None:
+            self._set_update_view("ready", version=self._pending_update.get("version", ""))
+        else:
+            self._silent_update_check = False
+            self._start_update_worker("check")
 
     def apply_pending_update(self, *, relaunch: bool) -> bool:
         """Startet den Austausch der EXE. Mit ``relaunch`` beendet sich Nexlori sofort und startet neu."""
@@ -2410,7 +2675,8 @@ QPushButton:disabled {{ color:{muted}; }}
             started = start_windows_self_update(pending["path"], pending.get("url") or RELEASES_PAGE, relaunch=relaunch)
         except Exception as exc:  # noqa: BLE001
             if relaunch:
-                QMessageBox.warning(self, "Nexlori-Update", f"Der Updater konnte nicht gestartet werden: {exc}")
+                self._set_update_view("error", error=f"Der Updater konnte nicht gestartet werden: {exc}")
+                self.show_update_center()
             return False
         if not started:
             if relaunch:
@@ -2418,6 +2684,7 @@ QPushButton:disabled {{ color:{muted}; }}
             return False
         self._applying_update = True
         if relaunch:
+            self._relaunching = True  # closeEvent merkt sich dadurch die offenen Tabs
             self.quit_application()
         return True
 
@@ -2428,77 +2695,80 @@ QPushButton:disabled {{ color:{muted}; }}
         data = dict(worker.result_data)
         self._update_worker = None
         worker.deleteLater()
+        if self._closing:
+            return
         silent = self._silent_update_check
         if data.get("error"):
-            message = str(data["error"])
-            if not silent:
-                self.statusBar().showMessage("Update-Vorgang fehlgeschlagen.", 5000)
-                QMessageBox.warning(self, "Nexlori-Update", message)
+            self._set_update_view("error", error=str(data["error"]))
+            if silent and self.settings.auto_update_check:
+                QTimer.singleShot(RETRY_CHECK_SECONDS * 1000, self._periodic_update_check)
             return
         if data.get("task") == "check":
+            try:
+                write_update_state(self.update_dir, last_check=datetime.now().isoformat(timespec="seconds"))
+            except OSError:
+                pass
             release = data.get("release")
             if not release:
-                if not silent:
-                    self.statusBar().showMessage("Nexlori ist auf dem neuesten Stand.", 4000)
-                    QMessageBox.information(self, "Nexlori-Update", f"Du verwendest Nexlori {APP_VERSION}. Das ist die neueste Version.")
+                self._set_update_view("current")
                 return
-            if not can_self_update():
-                # A Python-started Windows app cannot replace the interpreter; offer the signed release installer.
-                installer_url = installer_download_url(release)
-                if os.name == "nt" and installer_url:
-                    self.statusBar().showMessage(
-                        f"Nexlori {release['version']} ist verfügbar. Windows-Installer herunterladen.", 8000
-                    )
-                    if not silent:
-                        answer = QMessageBox.question(
-                            self, "Nexlori-Update verfügbar",
-                            f"Du startest Nexlori über Python. Diese laufende Python-Version kann sich nicht selbst "
-                            f"ersetzen. Soll der Windows-Installer für Nexlori {release['version']} heruntergeladen werden?",
-                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                            QMessageBox.StandardButton.Yes,
-                        )
-                        if answer == QMessageBox.StandardButton.Yes:
-                            QDesktopServices.openUrl(QUrl(installer_url))
-                    return
-                # Non-Windows runs or releases without the setup asset use the release page.
-                self.statusBar().showMessage(f"Nexlori {release['version']} ist verfügbar.", 8000)
-                if not silent:
-                    answer = QMessageBox.question(
-                        self, "Nexlori-Update verfügbar",
-                        f"Version {release['version']} ist verfügbar. Diese Nexlori-Version kann sich nicht selbst "
-                        "ersetzen. Release-Seite öffnen?",
-                    )
-                    if answer == QMessageBox.StandardButton.Yes:
-                        QDesktopServices.openUrl(QUrl(str(release.get("url") or RELEASES_PAGE)))
-                return
-            if self.settings.auto_update_install:
-                self._start_update_worker("download", release)
-                return
-            notes = str(release.get("body") or "Keine Release-Notizen vorhanden.")
-            answer = QMessageBox.question(
-                self, "Nexlori-Update verfügbar",
-                f"Version {release['version']} ist verfügbar. Du verwendest Nexlori {APP_VERSION}.\n\n"
-                + notes[:1200]
-                + "\n\nJetzt im Hintergrund herunterladen?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if answer == QMessageBox.StandardButton.Yes:
-                self._silent_update_check = False
-                self._start_update_worker("download", release)
-            else:
-                self.statusBar().showMessage(f"Nexlori {release['version']} ist verfügbar.", 5000)
-            return
-        if data.get("task") == "download":
+            self._offer_release(release)
+        elif data.get("task") == "download":
             release = data.get("release") or {}
-            pending = {
+            self._set_pending_update({
                 "version": str(release.get("version") or ""),
                 "path": str(data["path"]),
                 "url": str(release.get("url") or RELEASES_PAGE),
-            }
-            self._set_pending_update(pending, announce=True)
-            if not silent and self.isVisible():
-                self._offer_restart_for_update(pending, interactive=True)
+            }, announce=not (self._update_center is not None and self._update_center.isVisible()))
+
+    def _offer_release(self, release: dict) -> None:
+        """Lädt eine neue Version selbst oder bietet den passenden Weg an, falls das hier nicht geht."""
+        version = str(release.get("version") or "")
+        if can_self_update() and self.settings.auto_update_install:
+            self._start_update_worker("download", release)
+            return
+        if can_self_update():
+            hint, button = f"Du verwendest Nexlori {APP_VERSION}.", "Herunterladen"
+        elif os.name == "nt" and installer_download_url(release):
+            hint, button = (
+                "Nexlori läuft gerade über Python und kann sich so nicht selbst ersetzen. "
+                "Der Windows-Installer bringt dich auf die neue Version."
+            ), "Installer herunterladen"
+        else:
+            hint, button = "Diese Nexlori-Version kann sich nicht selbst ersetzen.", "Release-Seite öffnen"
+        already_shown = self._update_view.get("announced") == version
+        self._set_update_view(
+            "available", version=version, notes=str(release.get("body") or ""), release=release,
+            hint=hint, button=button, announced=version,
+        )
+        center_open = self._update_center is not None and self._update_center.isVisible()
+        if not already_shown and not center_open and self.isVisible():
+            self.toasts.show(
+                f"Nexlori {version} ist da", "", action=("Ansehen", self.show_update_center), timeout_ms=12000
+            )
+
+    def _announce_new_version(self) -> None:
+        """Beim ersten Start nach einem Update kurz melden, dass es geklappt hat."""
+        if self._closing:
+            return
+        state = read_update_state(self.update_dir)
+        previous = state.get("last_version", "")
+        # Bis 1.5.1 wurde keine Version gemerkt: ein vorhandenes Profil ohne Eintrag kommt aus einer älteren Version.
+        updated = was_updated(previous, APP_VERSION) if previous else self._existing_profile
+        if previous != APP_VERSION:
+            try:
+                write_update_state(self.update_dir, last_version=APP_VERSION)
+            except OSError:
+                return
+        if updated:
+            self.toasts.show(
+                f"Nexlori wurde auf {APP_VERSION} aktualisiert", "", action=("Was ist neu?", self.show_whats_new),
+                timeout_ms=12000,
+            )
+
+    def show_whats_new(self) -> None:
+        view = self.new_tab(start_page=False)
+        self._show_internal_page(view, "nexlori://whats-new")
 
     def show_developer_tools(self) -> None:
         """Open Chromium DevTools for the active tab: Elements, Console, Network and Performance."""
@@ -2624,6 +2894,8 @@ QPushButton:disabled {{ color:{muted}; }}
             return addons_page_html(self.theme)
         if label == "nexlori://home-network":
             return home_network_page_html(self.theme)
+        if label == "nexlori://whats-new":
+            return whats_new_page_html(self.theme, APP_VERSION, animation=self.motion.enabled)
         return None
 
     def _show_internal_page(self, view: QWebEngineView, label: str) -> None:
@@ -2665,6 +2937,8 @@ QPushButton:disabled {{ color:{muted}; }}
             self.show_addons_center()
         elif route in ("addons/manage", "addons/install-zip", "addons/install-folder"):
             self.show_extensions_manager({"addons/install-zip": "zip", "addons/install-folder": "folder"}.get(route))
+        elif route == "whats-new":
+            self._show_internal_page(view, "nexlori://whats-new")
         elif route == "home-network":
             self._show_internal_page(view, "nexlori://home-network")
         elif route == "home-network/open":
@@ -2863,7 +3137,8 @@ QPushButton:disabled {{ color:{muted}; }}
             return
         skip = {
             view for view in self._tab_activity
-            if view is current or getattr(view, "_nexlori_start", False) or getattr(view, "_nexlori_loading", False)
+            if view is current or getattr(view, "_nexlori_start", False) or getattr(view, "_nexlori_deferred", None)
+            or getattr(view, "_nexlori_loading", False)
             or self.tabs.indexOf(view) < 0 or view.page().recentlyAudible()
         }
         for view in tabs_to_sleep(self._tab_activity, now, self.settings.tab_sleep_minutes, skip):
@@ -2955,6 +3230,19 @@ QPushButton:disabled {{ color:{muted}; }}
         if not self.custom_titlebar:
             apply_native_titlebar_colors(self, self.theme)
 
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "toasts") and self.toasts.toasts:
+            # Erst nach dem Layout-Durchlauf stimmen die Maße der Webseiten-Fläche.
+            QTimer.singleShot(0, lambda: self.toasts.layout_toasts(animated=False))
+
+    def _stop_update_worker(self) -> None:
+        """Ein laufender Download wird beim Beenden sauber abgebrochen und beim nächsten Start neu geladen."""
+        worker = self._update_worker
+        if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+            worker.wait(4000)
+
     def _release_web_views(self) -> None:
         """Seiten vor dem Profil freigeben (verhindert „Release of profile requested but WebEnginePage still not deleted“)."""
         for index in range(self.tabs.count() - 1, -1, -1):
@@ -3000,6 +3288,8 @@ QPushButton:disabled {{ color:{muted}; }}
             self._devtools_window.close()
         self._save_settings()
         self._save_bookmarks()
+        self._store_session()
+        self._stop_update_worker()
         self._release_web_views()
         super().closeEvent(event)
 
@@ -3090,7 +3380,7 @@ def run(argv: list[str] | None = None) -> int:
     _write_smoke_progress("before-window-constructor")
     window = NexloriWindow(settings, settings_path, start_url)
     _write_smoke_progress("window-constructed")
-    app.installEventFilter(DialogThemer(lambda: window.theme, app))
+    DialogThemer(lambda: window.theme, window, lambda: window.motion)
     window.show()
     _write_smoke_progress("window-shown")
     # CI runners may not expose a native interactive desktop/window handle.

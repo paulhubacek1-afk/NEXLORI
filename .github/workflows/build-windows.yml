@@ -9,6 +9,16 @@ on:
       - ".github/workflows/tests.yml"
   push:
     branches: [main]
+    # Jeder Lauf hier wird als Update an alle Nutzer ausgeliefert – reine Doku- und Teständerungen lösen keinen aus.
+    paths:
+      - "NEXLORI/**"
+      - "!NEXLORI/README.md"
+      - "!NEXLORI/docs/**"
+      - "!NEXLORI/tests/**"
+      - ".github/workflows/build-windows.yml"
+
+concurrency:
+  group: windows-build-${{ github.ref }}
 
 permissions:
   contents: read
@@ -38,9 +48,16 @@ jobs:
           if (-not $match) { throw "Programmversion aus pyproject.toml konnte nicht gelesen werden." }
           $version = $match.Matches[0].Groups[1].Value
 
-          # Publish every successful main build to the version's release.
-          # If the release already exists, the release job replaces its assets.
+          # Publish every successful main build. Installed browsers only update to a HIGHER version, so a build
+          # whose version is already released gets a build suffix (1.6.0 -> 1.6.0-build.142) instead of
+          # silently replacing the old files, which no existing user would ever receive.
           $publish = "true"
+          if ("${{ github.event_name }}" -eq "push") {
+            $PSNativeCommandUseErrorActionPreference = $false
+            gh release view "v$version" *> $null
+            if ($LASTEXITCODE -eq 0) { $version = "$version-build.$env:GITHUB_RUN_NUMBER" }
+            $global:LASTEXITCODE = 0
+          }
 
           $initPath = "src/nexlori/__init__.py"
           $source = Get-Content $initPath -Raw
@@ -209,13 +226,19 @@ jobs:
           # errors by default; release lookup must be allowed to return "not found".
           $PSNativeCommandUseErrorActionPreference = $false
           $tag = "v" + "${{ needs.build.outputs.version }}"
+          # Diese Notizen zeigt das Update-Center im Browser an.
+          python NEXLORI/packaging/release_notes.py "${{ needs.build.outputs.version }}" notes.md
+          if ($LASTEXITCODE -ne 0) { throw "Release-Notizen konnten nicht erzeugt werden." }
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $tag existiert bereits. Windows-Dateien werden aktualisiert."
+            if ([int]$env:GITHUB_RUN_ATTEMPT -le 1) {
+              throw "Release $tag existiert bereits. Veröffentlichte Dateien werden nicht überschrieben."
+            }
+            Write-Host "Wiederholter Lauf: Windows-Dateien von $tag werden vervollständigt."
             gh release upload $tag dist\Nexlori.exe dist\Nexlori.exe.sha256 dist\Nexlori-Setup.exe --clobber
           } else {
             Write-Host "Release $tag existiert noch nicht. Er wird erstellt."
-            gh release create $tag dist\Nexlori.exe dist\Nexlori.exe.sha256 dist\Nexlori-Setup.exe --title "Nexlori $tag" --generate-notes
+            gh release create $tag dist\Nexlori.exe dist\Nexlori.exe.sha256 dist\Nexlori-Setup.exe --title "Nexlori $tag" --notes-file notes.md --target $env:GITHUB_SHA
           }
           if ($LASTEXITCODE -ne 0) { throw "GitHub-Release konnte nicht erstellt oder aktualisiert werden." }
 

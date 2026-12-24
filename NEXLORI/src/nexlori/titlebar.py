@@ -16,8 +16,9 @@ import sys
 
 from PySide6.QtCore import QEvent, QObject, QRect, Qt
 from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPen
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QMenu, QToolButton, QVBoxLayout, QWidget
 
+from .animations import fade_in_window
 from .core.themes import Theme, hex_to_rgb, relative_luminance
 
 TITLEBAR_HEIGHT = 42
@@ -56,15 +57,29 @@ def apply_native_titlebar_colors(widget: QWidget, theme: Theme) -> bool:
 
 
 class DialogThemer(QObject):
-    """Färbt die Titelleiste aller Dialoge ein, sobald sie erscheinen (Windows)."""
+    """Färbt Dialoge passend zum Theme ein (Windows) und blendet Dialoge und Menüs weich ein.
 
-    def __init__(self, get_theme, parent: QObject | None = None):
-        super().__init__(parent)
+    Der Filter hängt nur am Browserfenster und an dessen Dialogen, nicht an der ganzen Anwendung: Ein App-weiter
+    Python-Filter bekommt auch die internen Objekte von Chromium zu sehen und kann den Browser abstürzen lassen.
+    """
+
+    def __init__(self, get_theme, window: QWidget, get_motion=None):
+        super().__init__(window)
         self._get_theme = get_theme
+        self._get_motion = get_motion
+        window.installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
-        if event.type() == QEvent.Type.Show and isinstance(obj, QDialog) and obj.isWindow():
-            apply_native_titlebar_colors(obj, self._get_theme())
+        kind = event.type()
+        if kind == QEvent.Type.ChildPolished:  # kommt kurz vor dem ersten Anzeigen eines Kindfensters
+            child = event.child()
+            if isinstance(child, (QDialog, QMenu)) and child.isWindow():
+                child.installEventFilter(self)
+        elif kind == QEvent.Type.Show and isinstance(obj, (QDialog, QMenu)):
+            if isinstance(obj, QDialog):
+                apply_native_titlebar_colors(obj, self._get_theme())
+            if self._get_motion is not None:
+                fade_in_window(obj, self._get_motion())
         return False
 
 
@@ -75,6 +90,7 @@ class TitleBar(QWidget):
         super().__init__(window)
         self._window = window
         self.setObjectName("titleBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)  # sonst bleibt die Leiste neben den Tabs dunkler
         self.setFixedHeight(TITLEBAR_HEIGHT)
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 0, 0, 0)
