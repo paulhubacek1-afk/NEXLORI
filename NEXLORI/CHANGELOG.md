@@ -1,6 +1,6 @@
 # Nexlori – Änderungsprotokoll
 
-## 1.7.0 – Klassische Browser-Oberfläche und neue Arcade
+## 1.8.0 – Klassische Browser-Oberfläche und neue Arcade
 
 ### Neue Oberfläche
 - Gleich breite Tabs, das Plus sitzt direkt hinter dem letzten Tab. Rechtsklick auf einen Tab öffnet ein Menü zum Duplizieren und Schließen.
