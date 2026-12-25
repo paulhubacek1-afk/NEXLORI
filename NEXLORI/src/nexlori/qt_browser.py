@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from PySide6 import __version__ as PYSIDE_VERSION
 from PySide6.QtCore import (
     QFile, QIODevice, QObject, QEventLoop, QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRect,
-    QStringListModel, QThread, QTimer, QUrl, QUrlQuery, Qt, Signal, Slot, qVersion,
+    QSize, QStringListModel, QThread, QTimer, QUrl, QUrlQuery, Qt, Signal, Slot, qVersion,
 )
 from PySide6.QtGui import (
     QAction, QActionGroup, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
@@ -46,7 +46,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QStatusBar,
     QTabWidget,
     QSystemTrayIcon,
     QToolButton,
@@ -77,6 +76,8 @@ from .core.adblock import (
 )
 from .core.builtin_addons import ADDONS, build_addons_script, is_enabled, reader_script
 from .core.privacy import strip_tracking_params, tabs_to_sleep, upgrade_to_https
+from .core.arcade import MESSAGE_PREFIX, SCORES_FILE, load_scores, record_score
+from .core.single_instance import InstanceServer, notify_running_instance, server_name
 from .core.session import SESSION_FILE, is_restorable, save_session, take_session
 from .core.theme_shop import ShopError, ThemeStore, default_theme_dir
 from .core.themes import (
@@ -85,6 +86,8 @@ from .core.themes import (
 )
 from .links import DISCORD_URL, FEEDBACK_EMAIL, REPOSITORY_URL
 from .tabstrip import TabStrip
+from .chrome_ui import BookmarksBar, StatusBubble
+from .icons import icon as _ui_icon
 from .toasts import ToastHost
 from .titlebar import DialogThemer, ResizeFrame, TitleBar, apply_native_titlebar_colors
 from .web_safety import addons_page_html, error_page_html, home_network_page_html, is_nsfw_url, normalize_home_target
@@ -101,7 +104,7 @@ from .update_ui import UpdateCenter
 from .whats_new import whats_new_page_html
 from .updater import (
     PERIODIC_CHECK_SECONDS, RELEASES_PAGE, RETRY_CHECK_SECONDS, can_self_update, describe_last_check,
-    installer_download_url, pending_update, read_update_state, start_windows_self_update, was_updated,
+    IDLE_INSTALL_SECONDS, installer_download_url, pending_update, read_update_state, start_windows_self_update, was_updated,
     write_update_state,
 )
 
@@ -321,6 +324,9 @@ class ShieldInterceptor(QWebEngineUrlRequestInterceptor):
             return
 
 
+_DETACHED_WORKERS: list[QThread] = []
+
+
 class FilterListWorker(QThread):
     """Downloads Shield filter lists away from the UI thread and returns the merged domain set."""
 
@@ -333,8 +339,10 @@ class FilterListWorker(QThread):
 
     def run(self) -> None:
         for list_id in self.refresh_ids:
+            if self.isInterruptionRequested():
+                return
             try:
-                self.store.store(list_id, download_filter_list(list_id))
+                self.store.store(list_id, download_filter_list(list_id, should_stop=self.isInterruptionRequested))
                 self.result_data["updated"].append(list_id)
             except (FilterListError, OSError) as exc:
                 self.result_data["errors"].append(str(exc))
@@ -360,6 +368,12 @@ class BrowserPage(QWebEnginePage):
         self.owner = owner
         self._https_origin: str | None = None  # ursprüngliche http-Adresse, solange der https-Versuch läuft
         self.permissionRequested.connect(owner._handle_site_permission)
+
+    def javaScriptConsoleMessage(self, level, message, line, source) -> None:  # noqa: N802
+        if message.startswith(MESSAGE_PREFIX):
+            self.owner.save_arcade_score(self, message)
+            return
+        super().javaScriptConsoleMessage(level, message, line, source)
 
     def createWindow(self, _window_type):  # noqa: N802
         # Website popups can be blocked or opened in a Nexlori tab from Settings.
@@ -416,8 +430,12 @@ class NexloriWindow(QMainWindow):
         self.motion = Motion(settings.animations)
         self._existing_profile = settings_path.exists()
         self.session_path = settings_path.parent / SESSION_FILE
+        self.arcade_path = settings_path.parent / SCORES_FILE
         self._relaunching = False
+        self._hidden_since: float | None = None
         self._closed_tabs: list[dict[str, str]] = []
+        self._active_downloads = 0
+        self._hovered_link = ""
         self.theme_store = ThemeStore(default_theme_dir(settings_path))
         self.theme_store.load_into_registry()
         self._html_fullscreen = False
@@ -510,10 +528,16 @@ class NexloriWindow(QMainWindow):
             QTimer.singleShot(10000, self._start_silent_update_check)
         if not self_test:
             QTimer.singleShot(1800, self._announce_new_version)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setInterval(20_000)
+        self._idle_timer.timeout.connect(self._install_update_when_idle)
+        self._idle_timer.start()
 
     def _render_start_page(self) -> str:
         """Build the start page with the latest saved bookmarks."""
-        return _start_page(self.theme, self.settings.search_url, bookmarks=self.bookmarks, motion=self.motion.mode)
+        # Mit sichtbarer Lesezeichenleiste stünden dieselben Einträge sonst doppelt da.
+        bookmarks = [] if self.settings.bookmarks_bar else self.bookmarks
+        return _start_page(self.theme, self.settings.search_url, bookmarks=bookmarks, motion=self.motion.mode)
 
     def _setup_tray(self) -> None:
         """Keep Nexlori available from the Windows notification area while its window is hidden."""
@@ -556,6 +580,7 @@ class NexloriWindow(QMainWindow):
         QApplication.quit()
 
     def _build_ui(self) -> None:
+        self._icon_names: dict[QToolButton, str] = {}  # Symbole werden mit jedem Theme neu eingefärbt
         root = QWidget(self)
         outer = QVBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -567,26 +592,29 @@ class NexloriWindow(QMainWindow):
             self.title_bar.set_icon(self.windowIcon())
             outer.addWidget(self.title_bar)
 
-        self.accent_line = AccentLine(root, 4)
+        self.accent_line = AccentLine(root, 2)
         outer.addWidget(self.accent_line)
 
         tab_row = QHBoxLayout()
         tab_row.setContentsMargins(7, 5, 7, 0)
         tab_row.setSpacing(6)
-        # The tab-opening control stays on the left; the right side contains tabs only.
+        # Klassische Reihenfolge: Tabs, direkt dahinter das Plus.
         self.new_tab_button = MotionButton(root)
-        self.new_tab_button.setText("+")
+        self._icon_names[self.new_tab_button] = "plus"
         self.new_tab_button.setToolTip("Neuer Tab (Strg+T)")
         self.new_tab_button.setObjectName("newTabButton")
         self.new_tab_button.clicked.connect(lambda: self.new_tab())
-        tab_row.addWidget(self.new_tab_button)
-
         # Tab-Leiste und Seitenstapel sind getrennt: Die Leiste sitzt hier oben, die Webseiten ganz unten
         # unter der Suchleiste (früher lag die Suchleiste dadurch unter der Webseite).
         self.tabs = TabStrip(self)
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.tabs.currentChanged.connect(self._on_current_changed)
-        tab_row.addWidget(self.tabs.bar, 1)
+        self.tabs.bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tabs.bar.customContextMenuRequested.connect(self._show_tab_menu)
+        self.tabs.bar.available_width = lambda: self.width() - 80
+        tab_row.addWidget(self.tabs.bar)
+        tab_row.addWidget(self.new_tab_button)
+        tab_row.addStretch(1)
         self.tab_row_widget = QWidget(root)
         self.tab_row_widget.setLayout(tab_row)
         if self.title_bar is not None:
@@ -603,33 +631,34 @@ class NexloriWindow(QMainWindow):
         toolbar.setObjectName("toolbar")
         self.toolbar_widget = toolbar
         nav = QHBoxLayout(toolbar)
-        nav.setContentsMargins(12, 9, 12, 10)
-        nav.setSpacing(6)
+        nav.setContentsMargins(8, 5, 8, 5)
+        nav.setSpacing(2)
 
-        self.back_button = self._tool("←", "Zurück", self.go_back)
-        self.forward_button = self._tool("→", "Vorwärts", self.go_forward)
-        self.reload_button = self._tool("⟳", "Neu laden", self.reload_current)
-        self.home_button = self._tool("⌂", "Startseite", self.go_home)
+        self.back_button = self._tool("back", "Zurück (Alt+Links)", self.go_back)
+        self.forward_button = self._tool("forward", "Vorwärts (Alt+Rechts)", self.go_forward)
+        self.reload_button = self._tool("reload", "Neu laden (F5)", self.reload_or_stop)
+        self.home_button = self._tool("home", "Startseite", self.go_home)
         for button in (self.back_button, self.forward_button, self.reload_button, self.home_button):
             nav.addWidget(button)
 
-        # Keep the address/search pill visually centered between the navigation and tool clusters.
-        nav.addStretch(1)
+        nav.addSpacing(4)
         self.address = AddressBar(toolbar)
         self.address.setObjectName("addressBar")
         self.address.setPlaceholderText("Suchen oder Webadresse eingeben")
-        self.address.setMinimumHeight(42)
+        self.address.setMinimumHeight(36)
         self.address.setMinimumWidth(260)
-        self.address.setMaximumWidth(self.settings.toolbar_search_width)
         self.address.returnPressed.connect(self.navigate_address)
         self.address.escapePressed.connect(self._restore_address)
-        # Hoher Streckfaktor: Die Leiste füllt den freien Platz bis zur gewählten Maximalbreite
-        # (vorher blieb sie bei ca. 220 px stehen, egal wie breit das Fenster oder die Einstellung war).
+        # Standard ist die volle Breite; mit fester Breite sitzt die Leiste mittig (siehe _apply_toolbar_preferences).
+        self._address_gap_left = QWidget(toolbar)
+        self._address_gap_right = QWidget(toolbar)
+        nav.addWidget(self._address_gap_left, 1)
         nav.addWidget(self.address, 100)
-        nav.addStretch(1)
+        nav.addWidget(self._address_gap_right, 1)
+        nav.addSpacing(4)
         self._build_address_completer()
 
-        self.bookmark_button = self._tool("☆", "Lesezeichen hinzufügen/entfernen", self.toggle_bookmark)
+        self.bookmark_button = self._tool("star", "Lesezeichen hinzufügen/entfernen (Strg+D)", self.toggle_bookmark)
         nav.addWidget(self.bookmark_button)
         self.shield_button = MotionButton(toolbar)
         self.shield_button.setObjectName("shieldButton")
@@ -639,10 +668,10 @@ class NexloriWindow(QMainWindow):
         self.shield_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.shield_button.clicked.connect(self.show_shield_menu)
         nav.addWidget(self.shield_button)
-        self.music_button = self._tool("♫", "Spotify Mini-Player", self.show_spotify_popup)
+        self.music_button = self._tool("music", "Spotify Mini-Player", self.show_spotify_popup)
         nav.addWidget(self.music_button)
         self.page_theme_button = MotionButton(toolbar)
-        self.page_theme_button.setText("Aa")
+        self._icon_names[self.page_theme_button] = "text"
         self.page_theme_button.setToolTip("Webseite an das aktive Theme anpassen")
         self.page_theme_button.setCheckable(True)
         self.page_theme_button.setChecked(self.settings.adapt_page_theme)
@@ -650,7 +679,7 @@ class NexloriWindow(QMainWindow):
         self.page_theme_button.setObjectName("pageThemeButton")
         nav.addWidget(self.page_theme_button)
 
-        self.theme_button = self._tool("✦", "Theme auswählen", self.show_theme_menu)
+        self.theme_button = self._tool("palette", "Theme auswählen", self.show_theme_menu)
         nav.addWidget(self.theme_button)
         self.update_button = MotionButton(toolbar)
         self.update_button.setObjectName("updateButton")
@@ -661,7 +690,7 @@ class NexloriWindow(QMainWindow):
         self.update_button.clicked.connect(self._on_update_button)
         self.update_button.hide()
         nav.addWidget(self.update_button)
-        self.more_button = self._tool("⋮", "Nexlori-Menü", self.show_more_menu)
+        self.more_button = self._tool("menu", "Nexlori-Menü", self.show_more_menu)
         nav.addWidget(self.more_button)
         self.toolbar_icons = {
             "home": self.home_button,
@@ -673,6 +702,12 @@ class NexloriWindow(QMainWindow):
         }
         outer.addWidget(toolbar)
 
+        self.bookmarks_bar = BookmarksBar(
+            root, self.open_bookmark, lambda url: self.new_tab(url, start_page=False, activate=False), self._remove_bookmark,
+        )
+        outer.addWidget(self.bookmarks_bar)
+        self._refresh_bookmarks_bar()
+
         self.find_bar = QWidget(root)
         find_layout = QHBoxLayout(self.find_bar)
         find_layout.setContentsMargins(14, 2, 14, 7)
@@ -682,9 +717,9 @@ class NexloriWindow(QMainWindow):
         self.find_input.setPlaceholderText("Suchtext")
         self.find_input.returnPressed.connect(self.find_next)
         find_layout.addWidget(self.find_input, 1)
-        prev_btn = self._tool("↑", "Vorheriges Ergebnis", self.find_previous)
-        next_btn = self._tool("↓", "Nächstes Ergebnis", self.find_next)
-        close_btn = self._tool("×", "Suche schließen", self.hide_find)
+        prev_btn = self._tool("up", "Vorheriges Ergebnis", self.find_previous)
+        next_btn = self._tool("down", "Nächstes Ergebnis", self.find_next)
+        close_btn = self._tool("close", "Suche schließen", self.hide_find)
         find_layout.addWidget(prev_btn)
         find_layout.addWidget(next_btn)
         find_layout.addWidget(close_btn)
@@ -700,10 +735,7 @@ class NexloriWindow(QMainWindow):
         outer.addWidget(self.progress)
         outer.addWidget(self.tabs.stack, 1)
 
-        # Eigene Statusleiste innerhalb des Rahmens, damit der Größenänderungs-Rand rundum gleich bleibt.
-        self._status_bar = QStatusBar(root)
-        self._status_bar.setSizeGripEnabled(False)
-        outer.addWidget(self._status_bar)
+        self._status_bar = StatusBubble(root, self.tabs.stack)
 
         self.resize_frame: ResizeFrame | None = None
         if self.custom_titlebar:
@@ -712,19 +744,18 @@ class NexloriWindow(QMainWindow):
         else:
             self.setCentralWidget(root)
         self.toasts = ToastHost(self, self.tabs.stack)
-        self.statusBar().showMessage("Nexlori · Chromium-WebEngine")
         self._apply_toolbar_preferences()
         self._build_theme_menu()
         self._build_more_menu()
 
-    def statusBar(self) -> QStatusBar:  # noqa: N802
-        """Die Statusleiste liegt im eigenen Layout (siehe _build_ui) statt am Fensterrand."""
+    def statusBar(self) -> StatusBubble:  # noqa: N802
+        """Meldungen erscheinen als Blase unten links über der Seite statt in einer festen Leiste."""
         bar = getattr(self, "_status_bar", None)
         return bar if bar is not None else super().statusBar()
 
-    def _tool(self, label: str, tip: str, callback) -> QToolButton:
+    def _tool(self, icon_name: str, tip: str, callback) -> QToolButton:
         button = MotionButton(self)
-        button.setText(label)
+        self._icon_names[button] = icon_name
         button.setToolTip(tip)
         button.setAutoRaise(True)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -927,8 +958,12 @@ class NexloriWindow(QMainWindow):
     def _apply_toolbar_preferences(self) -> None:
         for name, button in self.toolbar_icons.items():
             button.setVisible(name in self.settings.toolbar_visible_icons)
-        self.address.setMaximumWidth(self.settings.toolbar_search_width)
+        full = self.settings.address_full_width
+        self.address.setMaximumWidth(16777215 if full else self.settings.toolbar_search_width)
         self.address.setMinimumWidth(min(220, self.settings.toolbar_search_width))
+        self._address_gap_left.setVisible(not full)
+        self._address_gap_right.setVisible(not full)
+        self._refresh_bookmarks_bar()
         self._apply_browser_theme()
 
     def customize_toolbar(self) -> None:
@@ -937,7 +972,7 @@ class NexloriWindow(QMainWindow):
         dialog.setMinimumWidth(470)
         layout = QVBoxLayout(dialog)
         intro = QLabel(
-            "Passe die zentrierte Suchleiste, die Icon-Größe und die sichtbaren Schnellzugriffe an. "
+            "Passe die Adressleiste, die Icon-Größe und die sichtbaren Schnellzugriffe an. "
             "Das Seiten-Theme-CSS bleibt davon unberührt.",
             dialog,
         )
@@ -950,7 +985,15 @@ class NexloriWindow(QMainWindow):
         search_width.setSingleStep(40)
         search_width.setSuffix(" px")
         search_width.setValue(self.settings.toolbar_search_width)
-        form.addRow("Breite der Suchleiste", search_width)
+        full_width = QCheckBox("Über die ganze Breite", dialog)
+        full_width.setChecked(self.settings.address_full_width)
+        search_width.setDisabled(full_width.isChecked())
+        full_width.toggled.connect(search_width.setDisabled)
+        form.addRow("Adressleiste", full_width)
+        form.addRow("Feste Breite", search_width)
+        bookmarks_bar = QCheckBox("Unter der Adressleiste anzeigen", dialog)
+        bookmarks_bar.setChecked(self.settings.bookmarks_bar)
+        form.addRow("Lesezeichenleiste", bookmarks_bar)
 
         icon_size = QSpinBox(dialog)
         icon_size.setRange(14, 30)
@@ -1000,6 +1043,8 @@ class NexloriWindow(QMainWindow):
             return
 
         self.settings.toolbar_search_width = search_width.value()
+        self.settings.address_full_width = full_width.isChecked()
+        self.settings.bookmarks_bar = bookmarks_bar.isChecked()
         self.settings.toolbar_icon_size = icon_size.value()
         if search_engine.currentData():
             self.settings.search_url = str(search_engine.currentData())
@@ -1052,6 +1097,7 @@ class NexloriWindow(QMainWindow):
         self.more_menu.addAction("Feedback per E-Mail …", self.open_feedback_email)
         self.more_menu.addAction("Verbesserung auf GitHub melden …", self.open_feedback_github)
         self.more_menu.addSeparator()
+        self.more_menu.addAction("Nexlori Arcade", self.show_arcade)
         self.more_menu.addAction("Was ist neu?", self.show_whats_new)
         self.more_menu.addAction("Über Nexlori", self.show_about)
         self.more_menu.addAction("Beenden", self.quit_application)
@@ -1097,6 +1143,7 @@ class NexloriWindow(QMainWindow):
         theme = self.theme
         icon_px = self.settings.toolbar_icon_size
         muted = _mix_hex(theme.fg, theme.surface, 0.45)
+        edge = _mix_hex(theme.surface, theme.fg, 0.2)
         close_icons = self._write_tab_close_icons(theme)
         close_css = (
             f'QTabBar::close-button {{ image:url("{close_icons[0]}"); subcontrol-position:right; border-radius:7px; padding:3px; }}\n'
@@ -1116,15 +1163,15 @@ QToolButton#titleButton:hover {{ background:{theme.bg}; color:{theme.accent}; }}
 QToolButton#titleCloseButton:hover {{ background:#E81123; color:#FFFFFF; }}
 QTabBar {{ background:{theme.surface}; }}
 QTabBar::tab {{ background:{theme.surface}; color:{theme.fg}; border:1px solid transparent;
- border-top-left-radius:9px; border-top-right-radius:9px; padding:5px 9px; margin-right:2px; min-width:68px; max-height:30px; }}
+ border-top-left-radius:9px; border-top-right-radius:9px; padding:5px 9px; text-align:left; }}
 QTabBar::tab:selected {{ background:{theme.bg}; border-color:{theme.surface}; }}
-QTabBar::tab:hover {{ background:{theme.bg}; }}
-QToolButton {{ color:{theme.fg}; background:transparent; border:0; border-radius:12px; min-width:{icon_px + 16}px; min-height:{icon_px + 16}px; padding:3px; font-size:{icon_px}px; }}
+QTabBar::tab:hover:!selected {{ background:{_mix_hex(theme.surface, theme.bg, 0.5)}; }}
+QToolButton {{ color:{theme.fg}; background:transparent; border:0; border-radius:8px; min-width:{icon_px + 16}px; min-height:{icon_px + 16}px; padding:3px; font-size:{icon_px}px; }}
 QToolButton:hover {{ background:{theme.surface}; }}
 QToolButton:pressed, QToolButton:checked {{ background:{theme.surface}; color:{theme.accent}; }}
 MotionButton:hover, MotionButton:pressed, MotionButton:checked {{ background:transparent; }}
-QToolButton#newTabButton {{ font-size:{icon_px + 3}px; min-width:{icon_px + 18}px; min-height:{icon_px + 18}px; }}
-QLineEdit {{ background:{theme.surface}; color:{theme.fg}; selection-background-color:{theme.accent}; selection-color:{theme.bg}; border:1px solid {theme.surface}; border-radius:16px; padding:9px 15px; }}
+QToolButton#newTabButton {{ font-size:{icon_px + 3}px; min-width:{icon_px + 18}px; min-height:{icon_px + 12}px; }}
+QLineEdit {{ background:{theme.surface}; color:{theme.fg}; selection-background-color:{theme.accent}; selection-color:{theme.bg}; border:1px solid {theme.surface}; border-radius:18px; padding:6px 13px; }}
 QLineEdit:focus {{ border:1px solid {theme.accent}; }}
 QLineEdit#addressBar {{ font-size:14px; }}
 QMenu {{ background:{theme.surface}; color:{theme.fg}; border:1px solid {theme.accent}; padding:5px; }}
@@ -1133,9 +1180,12 @@ QMenu::item:selected {{ background:{theme.bg}; color:{theme.accent}; }}
 QMenu::item:disabled {{ color:{muted}; }}
 QProgressBar#loadProgress {{ border:0; background:{theme.surface}; }}
 QProgressBar#loadProgress::chunk {{ background:{theme.accent}; }}
-QStatusBar {{ background:{theme.surface}; color:{theme.fg}; }}
-QStatusBar::item {{ border:0; }}
 QLabel {{ background:transparent; }}
+QLabel#statusBubble {{ background:{theme.surface}; color:{theme.fg}; border:1px solid {edge}; border-left:0; border-bottom:0;
+ border-top-right-radius:7px; padding:3px 11px 4px 9px; font-size:12px; }}
+QWidget#bookmarksBar {{ background:{theme.bg}; }}
+QToolButton#bookmarkButton {{ min-width:0; min-height:0; padding:4px 8px; border-radius:7px; font-size:12px; }}
+QToolButton#bookmarkButton:hover {{ background:{theme.surface}; }}
 QFrame#toast {{ background:{theme.surface}; border:1px solid {theme.accent}; border-radius:14px; }}
 QLabel#toastTitle {{ font-weight:700; }}
 QToolButton#toastClose {{ min-width:22px; min-height:22px; max-width:22px; max-height:22px; padding:0; font-size:15px; border-radius:11px; }}
@@ -1166,8 +1216,8 @@ QPushButton:disabled {{ color:{muted}; }}
             app.setPalette(palette)  # Dialoge und Menüs sind eigene Fenster und erben die Fensterpalette nicht
         self._apply_motion_look()
         self.accent_line.set_theme(theme)
+        self.accent_line.setVisible(bool(theme.stripes) and not self._html_fullscreen)  # nur Themes mit Streifen
         self.accent_line.set_flow(self.motion.continuous and self.isVisible())
-        self.statusBar().setStyleSheet(f"QStatusBar {{ background:{theme.surface}; color:{theme.fg}; }}")
         self.address.set_icon_color(theme.fg)
         self._completer.popup().setStyleSheet(
             f"QListView {{ background:{theme.surface}; color:{theme.fg}; border:1px solid {theme.accent}; padding:4px; }}"
@@ -1175,12 +1225,16 @@ QPushButton:disabled {{ color:{muted}; }}
             f"QListView::item:selected {{ background:{theme.bg}; color:{theme.accent}; }}"
         )
         if self.resize_frame is not None:
-            self.resize_frame.set_colors(theme.surface, theme.accent)
+            self.resize_frame.set_colors(theme.bg, edge)
         try:
             icon = _qt_app_icon(theme)
             self.setWindowIcon(icon)
             if self.title_bar is not None:
                 self.title_bar.set_icon(icon)
+            for index in range(self.tabs.count()):
+                view = self.tabs.widget(index)
+                if isinstance(view, QWebEngineView):
+                    self._on_icon_changed(view, view.icon())
         except Exception:  # noqa: BLE001 - das Icon ist rein kosmetisch
             pass
         if not self.custom_titlebar and self.isVisible():
@@ -1190,6 +1244,14 @@ QPushButton:disabled {{ color:{muted}; }}
         """Gibt Theme-Farben und Animationsstufe an alle selbst gezeichneten Elemente weiter."""
         for button in self.findChildren(MotionButton):
             button.set_look(self.theme, self.motion)
+            button.setIconSize(QSize(self.settings.toolbar_icon_size, self.settings.toolbar_icon_size))
+        muted = _mix_hex(self.theme.fg, self.theme.bg, 0.62)
+        for button, name in self._icon_names.items():
+            color = self.theme.accent if name == "star-filled" else self.theme.fg
+            button.setIcon(_ui_icon(name, color, disabled=muted))
+        self.bookmarks_bar.set_icons(_ui_icon("globe", self.theme.fg), _ui_icon("more", self.theme.fg))
+        if self.title_bar is not None:
+            self.title_bar.set_look(self.theme)
         self.tabs.set_look(self.theme, self.motion)
         self.progress.set_look(self.theme, self.motion)
         self.toasts.set_look(self.theme, self.motion)
@@ -1539,7 +1601,7 @@ QPushButton:disabled {{ color:{muted}; }}
         index = self.tabs.indexOf(view)
         if index < 0 or getattr(view, "_nexlori_deferred", None):
             return  # wiederhergestellte Tabs behalten ihren Titel, bis sie wirklich laden
-        title = title.strip() or ("Nexlori · Startseite" if getattr(view, "_nexlori_start", False) else "Neuer Tab")
+        title = title.strip() or ("Neuer Tab" if getattr(view, "_nexlori_start", False) else "Neuer Tab")
         self.tabs.setTabText(index, title[:26] + ("…" if len(title) > 26 else ""))
         if index == self.tabs.currentIndex():
             self.setWindowTitle(f"{title} — Nexlori")
@@ -1575,7 +1637,7 @@ QPushButton:disabled {{ color:{muted}; }}
         if view is self.current_view():
             self.progress.setValue(0)
             self.progress.show()
-            self.statusBar().showMessage("Seite wird geladen …")
+            self._update_reload_button()
 
     def _load_progress(self, view: QWebEngineView, value: int) -> None:
         if view is self.current_view():
@@ -1601,14 +1663,14 @@ QPushButton:disabled {{ color:{muted}; }}
             self._remember_visit(view)
         if view is self.current_view():
             self.progress.hide()
-            self.statusBar().showMessage(
-                "Geladen" if ok else "Seite konnte nicht vollständig geladen werden", 3500
-            )
+            self._update_reload_button()
+            if not ok:
+                self.statusBar().showMessage("Seite konnte nicht vollständig geladen werden", 3500)
         self.apply_page_theme(view)
         if getattr(view, "_nexlori_start", False) and view.url().toString() == "about:blank":
             index = self.tabs.indexOf(view)
             if index >= 0:
-                self.tabs.setTabText(index, "Nexlori · Startseite")
+                self.tabs.setTabText(index, "Neuer Tab")
 
     def _on_render_process_terminated(self, view: QWebEngineView, status, exit_code: int) -> None:
         """Keep Nexlori open when a Chromium renderer process crashes or is killed."""
@@ -1627,9 +1689,10 @@ QPushButton:disabled {{ color:{muted}; }}
 
     def _on_link_hovered(self, url: str) -> None:
         if url:
+            self._hovered_link = url
             self.statusBar().showMessage(url)
-        else:
-            self.statusBar().showMessage("Nexlori · Chromium-WebEngine")
+        elif self.statusBar().currentMessage() == self._hovered_link:
+            self.statusBar().clearMessage()  # andere Meldungen nicht vorzeitig ausblenden
 
     def _update_navigation_state(self) -> None:
         view = self.current_view()
@@ -1638,6 +1701,7 @@ QPushButton:disabled {{ color:{muted}; }}
         self.forward_button.setEnabled(enabled and view.history().canGoForward())
         self.reload_button.setEnabled(enabled)
         self.home_button.setEnabled(enabled)
+        self._update_reload_button()
 
     def navigate_address(self) -> None:
         text = self.address.text().strip()
@@ -1688,6 +1752,45 @@ QPushButton:disabled {{ color:{muted}; }}
         if view and view.history().canGoForward():
             view.forward()
 
+    def reload_or_stop(self) -> None:
+        view = self.current_view()
+        if view is not None and getattr(view, "_nexlori_loading", False):
+            view.stop()
+        else:
+            self.reload_current()
+
+    def _update_reload_button(self) -> None:
+        """Während des Ladens wird aus „Neu laden“ ein Abbrechen-Knopf."""
+        view = self.current_view()
+        loading = view is not None and getattr(view, "_nexlori_loading", False)
+        self._set_button_icon(self.reload_button, "stop" if loading else "reload")
+        self.reload_button.setToolTip("Laden abbrechen" if loading else "Neu laden (F5)")
+
+    def _show_tab_menu(self, position: QPoint) -> None:
+        index = self.tabs.bar.tabAt(position)
+        menu = QMenu(self)
+        menu.addAction("Neuer Tab", lambda: self.new_tab())
+        view = self.tabs.widget(index) if index >= 0 else None
+        if isinstance(view, QWebEngineView):
+            record = self._tab_record(view)
+            menu.addSeparator()
+            menu.addAction("Neu laden", lambda: (self.tabs.setCurrentIndex(self.tabs.indexOf(view)), self.reload_current()))
+            duplicate = menu.addAction("Duplizieren", lambda: self._open_record(record, activate=True))
+            duplicate.setEnabled(record is not None)
+            menu.addSeparator()
+            menu.addAction("Tab schließen", lambda: self.close_tab(self.tabs.indexOf(view)))
+            others = menu.addAction("Andere Tabs schließen", lambda: self._close_other_tabs(view))
+            others.setEnabled(self.tabs.count() > 1)
+        reopen = menu.addAction("Geschlossenen Tab wieder öffnen", self.reopen_closed_tab)
+        reopen.setEnabled(bool(self._closed_tabs))
+        menu.exec(self.tabs.bar.mapToGlobal(position))
+        menu.deleteLater()
+
+    def _close_other_tabs(self, keep: QWebEngineView) -> None:
+        for index in range(self.tabs.count() - 1, -1, -1):
+            if self.tabs.widget(index) is not keep:
+                self.close_tab(index)
+
     def reload_current(self) -> None:
         view = self.current_view()
         if view is None:
@@ -1708,7 +1811,7 @@ QPushButton:disabled {{ color:{muted}; }}
             view.setHtml(self._render_start_page(), QUrl("about:blank"))
             index = self.tabs.indexOf(view)
             if index >= 0:
-                self.tabs.setTabText(index, "Nexlori · Startseite")
+                self.tabs.setTabText(index, "Neuer Tab")
 
     def _restore_address(self) -> None:
         """Esc in der Adressleiste: Eingabe verwerfen und die aktuelle Adresse wieder anzeigen."""
@@ -1816,14 +1919,40 @@ QPushButton:disabled {{ color:{muted}; }}
         self._refresh_suggestions()
         self._refresh_open_start_pages()
         self._update_bookmark_button()
+        self._refresh_bookmarks_bar()
         self.bookmark_button.pop()
         self.statusBar().showMessage(message, 2200)
+
+    def _set_button_icon(self, button: QToolButton, name: str) -> None:
+        if self._icon_names.get(button) == name:
+            return
+        self._icon_names[button] = name
+        button.setIcon(_ui_icon(
+            name, self.theme.accent if name == "star-filled" else self.theme.fg,
+            disabled=_mix_hex(self.theme.fg, self.theme.bg, 0.62),
+        ))
+
+    def _refresh_bookmarks_bar(self) -> None:
+        self.bookmarks_bar.set_bookmarks(self.bookmarks)
+        self.bookmarks_bar.setVisible(
+            self.settings.bookmarks_bar and bool(self.bookmarks) and not self._html_fullscreen
+        )
+
+    def _remove_bookmark(self, url: str) -> None:
+        self.bookmarks = [item for item in self.bookmarks if item.get("url") != url]
+        self._save_bookmarks()
+        self._refresh_suggestions()
+        self._refresh_open_start_pages()
+        self._update_bookmark_button()
+        # Der Knopf, dessen Menü gerade offen ist, darf erst danach verschwinden.
+        QTimer.singleShot(0, self._refresh_bookmarks_bar)
 
     def _update_bookmark_button(self) -> None:
         view = self.current_view()
         url = view.url().toString() if view else ""
         saved = any(item.get("url") == url for item in self.bookmarks)
-        self.bookmark_button.setText("★" if saved else "☆")
+        self._set_button_icon(self.bookmark_button, "star-filled" if saved else "star")
+        self.bookmark_button.setToolTip("Lesezeichen entfernen (Strg+D)" if saved else "Lesezeichen hinzufügen (Strg+D)")
 
     def _load_bookmarks(self) -> list[dict[str, str]]:
         try:
@@ -1902,6 +2031,8 @@ QPushButton:disabled {{ color:{muted}; }}
         card = {"toast": self.toasts.show(target.name, "Download gestartet …", progress=0, timeout_ms=0), "percent": -1}
         card["toast"].destroyed.connect(lambda: card.update(toast=None))
 
+        self._active_downloads += 1
+
         def progressed() -> None:
             toast, total = card["toast"], download.totalBytes()
             if toast is None or toast.closing or download.state() != states.DownloadInProgress:
@@ -1917,8 +2048,14 @@ QPushButton:disabled {{ color:{muted}; }}
             )
 
         def changed(state) -> None:
+            if state == states.DownloadInProgress and card.get("ended"):  # nach einer Unterbrechung fortgesetzt
+                card["ended"] = False
+                self._active_downloads += 1
             if self._closing or state not in (states.DownloadCompleted, states.DownloadInterrupted, states.DownloadCancelled):
                 return
+            if not card.get("ended"):
+                card["ended"] = True
+                self._active_downloads -= 1
             if state == states.DownloadCompleted:
                 content, options = "Download fertig", {
                     "action": ("Ordner öffnen", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.parent)))),
@@ -2509,7 +2646,7 @@ QPushButton:disabled {{ color:{muted}; }}
             return
         view._nexlori_start = False
         view._nexlori_internal = "nexlori://blocked"
-        view.setHtml(error_page_html(self.theme, "blocked", url), QUrl("about:blank"))
+        view.setHtml(error_page_html(self.theme, "blocked", url, animation=self.motion.enabled), QUrl("about:blank"))
         if view is self.current_view():
             self.address.setText(url)
             self.address.setModified(False)
@@ -2575,7 +2712,7 @@ QPushButton:disabled {{ color:{muted}; }}
         if self._update_center is None:
             return
         on_exit = (
-            " Sonst wird es beim nächsten Beenden installiert." if self.settings.auto_update_install else ""
+            " Sonst wird es installiert, sobald du das Fenster schließt." if self.settings.auto_update_install else ""
         )
         texts = {
             "idle": (f"Nexlori {APP_VERSION}", "Hier siehst du, ob eine neue Version bereitsteht.", "Nach Updates suchen"),
@@ -2624,7 +2761,7 @@ QPushButton:disabled {{ color:{muted}; }}
         except OSError:
             pending = None
         if pending is not None and can_self_update():
-            self._set_pending_update(pending, announce=False)
+            self._set_pending_update(pending, announce=True)
 
     def _set_pending_update(self, pending: dict, *, announce: bool) -> None:
         self._pending_update = pending
@@ -2633,7 +2770,7 @@ QPushButton:disabled {{ color:{muted}; }}
         self.update_button.pulse()
         if not announce:
             return
-        later = "Es wird beim nächsten Beenden automatisch installiert." if self.settings.auto_update_install else ""
+        later = "Sonst wird es installiert, sobald du das Fenster schließt." if self.settings.auto_update_install else ""
         if self.isVisible():
             self.toasts.show(
                 f"Nexlori {version} ist bereit", later, action=("Jetzt neu starten", self.show_update_center),
@@ -2666,20 +2803,65 @@ QPushButton:disabled {{ color:{muted}; }}
             self._silent_update_check = False
             self._start_update_worker("check")
 
-    def apply_pending_update(self, *, relaunch: bool) -> bool:
+    def _install_update_when_idle(self) -> None:
+        """Installiert ein geprüftes Update, während Nexlori unbenutzt im Infobereich liegt.
+
+        Früher wartete es auf „Beenden“. Wer das Fenster nur schließt, blieb dadurch dauerhaft auf der alten Version.
+        """
+        if self.isVisible() or self._closing:
+            self._hidden_since = None
+            return
+        now = time.monotonic()
+        if self._hidden_since is None:
+            self._hidden_since = now
+        if (
+            self._pending_update is None or self._applying_update or not self.settings.auto_update_install
+            or now - self._hidden_since < IDLE_INSTALL_SECONDS or self._background_work_running()
+        ):
+            return
+        failed = read_update_state(self.update_dir).get("idle_install", "")
+        version = str(self._pending_update.get("version") or "")
+        if failed == version:
+            return  # schon einmal erfolglos versucht: keine Neustart-Schleife, der Knopf bleibt
+        try:
+            write_update_state(self.update_dir, idle_install=version)
+        except OSError:
+            return
+        self.apply_pending_update(relaunch=True, background=True)
+
+    def _background_work_running(self) -> bool:
+        """Musik, Downloads und offene Hilfsfenster werden nicht durch einen Neustart unterbrochen."""
+        if self._active_downloads or (self._spotify_popup is not None and self._spotify_popup.isVisible()):
+            return True
+        views = [self.tabs.widget(index) for index in range(self.tabs.count())]
+        if self._spotify_popup is not None:
+            views.extend(self._spotify_popup.findChildren(QWebEngineView))
+        return any(isinstance(view, QWebEngineView) and view.page().recentlyAudible() for view in views)
+
+    def open_from_other_instance(self, target: str) -> None:
+        """Ein zweiter Start landet hier: Fenster zeigen und gegebenenfalls den Link öffnen."""
+        self._show_from_tray()
+        if target.strip():
+            view = self.new_tab(start_page=False)
+            self.navigate_view(view, normalize_input(target, self.settings.search_url))
+
+    def apply_pending_update(self, *, relaunch: bool, background: bool = False) -> bool:
         """Startet den Austausch der EXE. Mit ``relaunch`` beendet sich Nexlori sofort und startet neu."""
         pending = self._pending_update
         if pending is None or self._applying_update:
             return False
         try:
-            started = start_windows_self_update(pending["path"], pending.get("url") or RELEASES_PAGE, relaunch=relaunch)
+            started = start_windows_self_update(
+                pending["path"], pending.get("url") or RELEASES_PAGE, relaunch=relaunch,
+                background=background,
+            )
         except Exception as exc:  # noqa: BLE001
-            if relaunch:
+            if relaunch and not background:
                 self._set_update_view("error", error=f"Der Updater konnte nicht gestartet werden: {exc}")
                 self.show_update_center()
             return False
         if not started:
-            if relaunch:
+            if relaunch and not background:
                 QDesktopServices.openUrl(QUrl(pending.get("url") or RELEASES_PAGE))
             return False
         self._applying_update = True
@@ -2765,6 +2947,10 @@ QPushButton:disabled {{ color:{muted}; }}
                 f"Nexlori wurde auf {APP_VERSION} aktualisiert", "", action=("Was ist neu?", self.show_whats_new),
                 timeout_ms=12000,
             )
+
+    def show_arcade(self) -> None:
+        view = self.new_tab(start_page=False)
+        self._show_internal_page(view, "nexlori://game")
 
     def show_whats_new(self) -> None:
         view = self.new_tab(start_page=False)
@@ -2889,11 +3075,11 @@ QPushButton:disabled {{ color:{muted}; }}
     # ------------------------------------------------------------------ Interne nexlori://-Links
     def _internal_page_html(self, label: str) -> str | None:
         if label == "nexlori://game":
-            return game_page_html()
+            return game_page_html(self.theme, load_scores(self.arcade_path), motion=self.motion.mode)
         if label == "nexlori://addons":
-            return addons_page_html(self.theme)
+            return addons_page_html(self.theme, animation=self.motion.enabled)
         if label == "nexlori://home-network":
-            return home_network_page_html(self.theme)
+            return home_network_page_html(self.theme, animation=self.motion.enabled)
         if label == "nexlori://whats-new":
             return whats_new_page_html(self.theme, APP_VERSION, animation=self.motion.enabled)
         return None
@@ -2906,9 +3092,23 @@ QPushButton:disabled {{ color:{muted}; }}
         view._nexlori_internal = label
         view.setHtml(html, QUrl("about:blank"))
         if view is self.current_view():
+            if label == "nexlori://game":
+                view.setFocus()  # die Pfeiltasten sollen sofort das Spiel steuern
             self.address.setText(label)
             self.address.setModified(False)
             self.address.set_security("internal")
+
+    def save_arcade_score(self, page: QWebEnginePage, message: str) -> None:
+        """Rekorde nimmt Nexlori nur von der eigenen Spielseite an, nicht von Websites."""
+        view = QWebEngineView.forPage(page)
+        if view is None or getattr(view, "_nexlori_internal", None) != "nexlori://game":
+            return
+        if view.url().toString() not in ("", "about:blank"):
+            return
+        try:
+            record_score(self.arcade_path, message)
+        except OSError:
+            self.statusBar().showMessage("Der Rekord konnte nicht gespeichert werden.", 3000)
 
     def handle_internal_url(
         self, page: QWebEnginePage, url: QUrl, *, allow_from_address_bar: bool = False
@@ -3171,7 +3371,7 @@ QPushButton:disabled {{ color:{muted}; }}
             return
         self._html_fullscreen = on
         chrome = [
-            self.title_bar, self.accent_line, self.tab_row_widget, self.toolbar_widget, self.find_bar,
+            self.title_bar, self.accent_line, self.tab_row_widget, self.toolbar_widget, self.bookmarks_bar, self.find_bar,
             self.progress, self._status_bar,
         ]
         if on:
@@ -3232,16 +3432,24 @@ QPushButton:disabled {{ color:{muted}; }}
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if hasattr(self, "toasts") and self.toasts.toasts:
+        if hasattr(self, "toasts"):
             # Erst nach dem Layout-Durchlauf stimmen die Maße der Webseiten-Fläche.
-            QTimer.singleShot(0, lambda: self.toasts.layout_toasts(animated=False))
+            QTimer.singleShot(0, lambda: (self.toasts.layout_toasts(animated=False), self._status_bar.place()))
 
-    def _stop_update_worker(self) -> None:
-        """Ein laufender Download wird beim Beenden sauber abgebrochen und beim nächsten Start neu geladen."""
-        worker = self._update_worker
-        if worker is not None and worker.isRunning():
+    def _stop_workers(self) -> None:
+        """Laufende Downloads (Update, Filterlisten) beim Beenden abbrechen; sie laden beim nächsten Start neu.
+
+        Ein Thread, der nicht rechtzeitig endet, wird vom Fenster gelöst. Würde er mit dem Fenster zerstört, solange
+        er noch läuft, stürzte Nexlori beim Beenden ab.
+        """
+        for worker in (self._update_worker, self._filter_worker):
+            if worker is None or not worker.isRunning():
+                continue
             worker.requestInterruption()
-            worker.wait(4000)
+            if not worker.wait(2000):
+                worker.finished.disconnect()
+                worker.setParent(None)
+                _DETACHED_WORKERS.append(worker)
 
     def _release_web_views(self) -> None:
         """Seiten vor dem Profil freigeben (verhindert „Release of profile requested but WebEnginePage still not deleted“)."""
@@ -3289,7 +3497,7 @@ QPushButton:disabled {{ color:{muted}; }}
         self._save_settings()
         self._save_bookmarks()
         self._store_session()
-        self._stop_update_worker()
+        self._stop_workers()
         self._release_web_views()
         super().closeEvent(event)
 
@@ -3374,14 +3582,20 @@ def run(argv: list[str] | None = None) -> int:
     app.setWindowIcon(_qt_app_icon())
     app.setStyle("Fusion")
     _write_smoke_progress("application-configured")
-    start_url = None
-    if argv:
-        start_url = normalize_input(" ".join(arg for arg in argv if not arg.startswith("-")), settings.search_url)
+    background = "--background" in argv  # stiller Neustart nach einem Update
+    target = " ".join(arg for arg in argv if not arg.startswith("-")).strip()
+    start_url = normalize_input(target, settings.search_url) if target else None
+    instance = server_name(settings_path)
+    if notify_running_instance(instance, target):
+        return 0
     _write_smoke_progress("before-window-constructor")
     window = NexloriWindow(settings, settings_path, start_url)
     _write_smoke_progress("window-constructed")
     DialogThemer(lambda: window.theme, window, lambda: window.motion)
-    window.show()
+    server = InstanceServer(instance, window)
+    server.opened.connect(window.open_from_other_instance)
+    if not (background and window.tray_icon is not None and window.tray_icon.isVisible()):
+        window.show()
     _write_smoke_progress("window-shown")
     # CI runners may not expose a native interactive desktop/window handle.
     # A marker lets the Windows smoke test verify that construction reached show().
@@ -3394,4 +3608,10 @@ def run(argv: list[str] | None = None) -> int:
             )
         except OSError as exc:
             print(f"Nexlori smoke marker could not be written: {exc}", file=sys.stderr)
-    return app.exec()
+    code = app.exec()
+    if any(not worker.wait(1500) for worker in _DETACHED_WORKERS):
+        # Einstellungen, Lesezeichen und Sitzung sind gespeichert. Ein noch wartender Netzwerk-Thread würde das normale
+        # Beenden mit einem Absturz quittieren.
+        sys.stdout and sys.stdout.flush()
+        os._exit(code)
+    return code

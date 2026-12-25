@@ -446,7 +446,7 @@ class FilterListStore:
             raise
 
 
-def download_filter_list(list_id: str, *, timeout: float = 20.0) -> set[str]:
+def download_filter_list(list_id: str, *, timeout: float = 20.0, should_stop=None) -> set[str]:
     """Lädt eine bekannte Filterliste über HTTPS und gibt nur gültige Domains zurück."""
     item = next((entry for entry in FILTER_LISTS if entry.id == list_id), None)
     if item is None:
@@ -456,7 +456,14 @@ def download_filter_list(list_id: str, *, timeout: float = 20.0) -> set[str]:
     request = urllib.request.Request(item.url, headers={"User-Agent": "Nexlori-Shield/1.0"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read(MAX_LIST_BYTES + 1)
+            raw = bytearray()
+            while len(raw) <= MAX_LIST_BYTES:
+                if should_stop is not None and should_stop():
+                    raise FilterListError("Die Aktualisierung wurde abgebrochen.")
+                chunk = response.read(128 * 1024)
+                if not chunk:
+                    break
+                raw += chunk
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise FilterListError(f"{item.label} konnte nicht geladen werden.") from exc
     if len(raw) > MAX_LIST_BYTES:

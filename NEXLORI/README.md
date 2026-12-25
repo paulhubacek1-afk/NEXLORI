@@ -4,7 +4,7 @@
 
 Nexlori soll nicht einfach ein anderer Browser mit neuem Logo sein. Die Idee ist ein Browser mit eigener Identität, einer ruhigen und anpassbaren Oberfläche und Funktionen, die Rücksicht auf RAM, CPU, Akku und Datenverbrauch nehmen.
 
-> **Projektstand:** Nexlori 1.6.0 baut auf Qt WebEngine 6.12 / Chromium 140 auf. Enthalten sind eine anpassbare Browserleiste, Themes, einstellbare Website-Themes, ein Theme-Shop, der eingebaute Werbe- und Trackerschutz Nexlori Shield, lokale Add-ons, ein Manager für kompatible Manifest-V3-Erweiterungen, Spotify-Mini-Player, verschlüsselter Passwort-Tresor und automatische Updates. Nicht jede Website oder Erweiterung ist garantiert kompatibel.
+> **Projektstand:** Nexlori 1.8.0 baut auf Qt WebEngine 6.12 / Chromium 140 auf. Enthalten sind eine anpassbare Browserleiste, Themes, einstellbare Website-Themes, ein Theme-Shop, der eingebaute Werbe- und Trackerschutz Nexlori Shield, lokale Add-ons, ein Manager für kompatible Manifest-V3-Erweiterungen, Spotify-Mini-Player, verschlüsselter Passwort-Tresor und automatische Updates. Nicht jede Website oder Erweiterung ist garantiert kompatibel.
 
 ## Die Grundidee
 
@@ -86,7 +86,7 @@ Nexlori soll ein Browser sein, in dem Menschen ihre Persönlichkeit zeigen könn
 
 ## Projektstand der Umsetzung
 
-Stand: **Nexlori 1.6.0**. Die Windows-Anwendung nutzt Qt WebEngine 6.10+/Chromium für JavaScript, moderne CSS-Layouts, Bilder, Formulare, Cookies und Local Storage. Einzelne Webseiten können trotzdem spezielle DRM-Komponenten benötigen oder eingebettete Browser blockieren.
+Stand: **Nexlori 1.8.0**. Die Windows-Anwendung nutzt Qt WebEngine 6.10+/Chromium für JavaScript, moderne CSS-Layouts, Bilder, Formulare, Cookies und Local Storage. Einzelne Webseiten können trotzdem spezielle DRM-Komponenten benötigen oder eingebettete Browser blockieren.
 
 ### Nexlori für Windows herunterladen
 
@@ -104,7 +104,7 @@ Die EXE ist nicht digital signiert. Windows kann deshalb beim ersten Start eine 
 
 | Bereich | Stand |
 |---|---|
-| Browserleiste | Zentrierte, abgerundete Adress-/Suchleiste, einstellbare Breite, Icon-Größe und Schnellzugriffe; Lesezeichenliste direkt unter der Startseiten-Suche; neutrale Startseite ohne Projektwerbung |
+| Browserleiste | Klassische Adress-/Suchleiste über die ganze Breite (oder feste Breite), Lesezeichenleiste, Icon-Größe und Schnellzugriffe; neutrale Startseite ohne Projektwerbung |
 | Tabs und Web | Tabs, Zurück/Vorwärts, Neu laden, Startseite, Lesezeichen, Verlauf, Seitensuche, Zoom und Download-Dialog auf Basis von Chromium |
 | Themes | Basis-, Gothic-, Cyberpunk-, Wald-, Ozean-, Sakura-, Kaffee- und Mitternacht-Themes plus 60 Pride-Farbwelten für häufige Flaggen aus Gender-, Sexualitäts-, Romantik- und Ace-Spektrum. Drei Pride-Favoriten sind direkt auswählbar. |
 | Website-Farben | Das lokale Theme-CSS wird bei jedem neuen Dokument bei DOM-Ready angewendet. Es bleibt optional und lässt sich in den Einstellungen abschalten; Webseiten können bestimmte Stile weiterhin selbst überschreiben. |
@@ -113,7 +113,7 @@ Die EXE ist nicht digital signiert. Windows kann deshalb beim ersten Start eine 
 | Spotify | Abtrennbarer Mini-Player mit Spotify-Weboberfläche und Link-Eingabe. Anmeldung und Wiedergabe richten sich nach Spotify und dem jeweiligen Konto. |
 | Passwortmanager | Lokaler verschlüsselter Tresor mit Master-Passphrase und Passwortgenerator. Bei passenden HTTPS-Anmeldeformularen kann Nexlori nachfragen, ob der Nutzer die Zugangsdaten verschlüsselt speichern möchte. Ohne Zustimmung wird nicht gespeichert; automatisches Ausfüllen bleibt deaktiviert. |
 | Hintergrundbetrieb | Optional beim Schließen im Windows-Infobereich weiterlaufen; über das Tray-Menü erneut öffnen oder vollständig beenden. Falls Windows keinen Infobereich bereitstellt, schließt Nexlori normal. |
-| Arcade | Eigenes Offline-Minispiel „Neon Snake“ unter `nexlori://game`, mit Tastatursteuerung, Pause, Neustart und lokalem Rekord. |
+| Arcade | Eingebautes Snake unter `nexlori://game`: drei Spielarten, Kombos, Farben des aktiven Themes und gespeicherte Rekorde. Läuft offline. |
 | Entwickler | F12 öffnet Chromium-DevTools; separates Diagnosefenster mit Browser-/Engine-Version, Betriebssystem, Renderer-Prozess, Tabs, Profilpfaden und Schutzstatus. |
 | Standardbrowser | In den Einstellungen „Standardbrowser“ wählen und anschließend die HTTP-/HTTPS-Zuordnung in den Windows-Einstellungen bestätigen. |
 | Updates | Automatischer Release-Check (Start + alle 6 Stunden), Hintergrund-Download über HTTPS, SHA-256-Prüfung und Installation beim Beenden oder per Update-Knopf. Fortschritt und Neuerungen zeigt das Update-Center; nach dem Neustart sind die Tabs wieder da. Jeder erfolgreiche Build auf `main` wird veröffentlicht: mit neuer Version aus `pyproject.toml`, sonst mit Build-Nummer (z. B. `1.6.0-build.142`). |

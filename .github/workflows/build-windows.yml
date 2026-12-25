@@ -155,6 +155,36 @@ jobs:
           }
           & taskkill.exe /PID $process.Id /T /F | Out-Null
 
+      - name: Selbst-Update mit echtem EXE-Austausch prüfen
+        shell: pwsh
+        run: |
+          # Startet eine installierte EXE, lässt sie sich durch ein "Update" ersetzen und wartet, bis das neue
+          # Nexlori von selbst wieder ein Fenster zeigt.
+          $dir = Join-Path $env:RUNNER_TEMP "nexlori-update-test"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $exe = Join-Path $dir "Nexlori.exe"
+          $staged = Join-Path $dir "Nexlori.exe.pending"
+          $marker = Join-Path $dir "marker.txt"
+          $log = Join-Path $env:LOCALAPPDATA "Nexlori\updates\update.log"
+          Copy-Item "dist\Nexlori.exe" $exe
+          Copy-Item "dist\Nexlori.exe" $staged
+          Remove-Item $marker, $log -Force -ErrorAction SilentlyContinue
+          $env:NEXLORI_SMOKE_MARKER = $marker
+          $process = Start-Process -FilePath $exe -ArgumentList @("--selftest-update", $staged) -PassThru
+          if (-not $process.WaitForExit(90000)) { throw "Der Update-Start hängt." }
+          if ($process.ExitCode -ne 0) { throw "Der Update-Helfer wurde nicht gestartet (Exit-Code $($process.ExitCode))." }
+          $deadline = (Get-Date).AddSeconds(150)
+          while ((Get-Date) -lt $deadline -and -not (Test-Path $marker)) { Start-Sleep -Seconds 1 }
+          if (Test-Path $log) { Get-Content $log }
+          Remove-Item Env:NEXLORI_SMOKE_MARKER -ErrorAction SilentlyContinue
+          $shown = (Test-Path $marker) -and ((Get-Content $marker -Raw) -match "shown=True")
+          $replaced = (Test-Path $exe) -and -not (Test-Path $staged)
+          & taskkill.exe /IM Nexlori.exe /T /F | Out-Null
+          $global:LASTEXITCODE = 0
+          if (-not $replaced) { throw "Die EXE wurde nicht ausgetauscht." }
+          if (-not $shown) { throw "Nexlori ist nach dem Update nicht wieder gestartet." }
+          Write-Host "Selbst-Update erfolgreich: EXE ausgetauscht und neu gestartet."
+
       - name: SHA-256-Prüfsumme erzeugen
         shell: pwsh
         run: |

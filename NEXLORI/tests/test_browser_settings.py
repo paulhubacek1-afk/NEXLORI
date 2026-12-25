@@ -107,3 +107,11 @@ def test_lenient_load_keeps_up_to_seven_mixed_themes(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"theme": "dunkel", "theme_mix": mix}), encoding="utf-8")
     assert Settings.load_lenient(path).theme_mix == mix
+
+
+def test_untouched_toolbar_moves_to_the_classic_selection_once():
+    old = ["home", "bookmark", "shield", "spotify", "page_theme", "theme"]
+    base = {"adblock_enabled": True, "toolbar_visible_icons": old}
+    assert Settings.from_dict(base).toolbar_visible_icons == ["home", "bookmark", "shield"]
+    assert Settings.from_dict({**base, "bookmarks_bar": True}).toolbar_visible_icons == old      # bewusst gewählt
+    assert Settings.from_dict({**base, "toolbar_visible_icons": old[:5]}).toolbar_visible_icons == old[:5]

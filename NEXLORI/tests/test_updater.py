@@ -272,3 +272,22 @@ def test_last_check_text_and_build_updates():
     assert updater.was_updated("1.5.1", "1.6.0") and updater.was_updated("1.6.0", "1.6.0-build.142")
     assert not updater.was_updated("1.6.0", "1.6.0") and not updater.was_updated("kaputt", "1.6.0")
     assert find_update("1.6.0", [release("1.6.0"), release("1.6.0-build.142")])["tag_name"] == "v1.6.0-build.142"
+
+
+def test_helper_starts_the_new_version_without_paths_of_the_old_one(monkeypatch, tmp_path):
+    """Mit geerbten PyInstaller-Werten sucht das neue Nexlori den gelöschten Entpackordner der alten Version."""
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", "C:/Temp/_MEI123")
+    monkeypatch.setenv("_PYI_ARCHIVE_FILE", "C:/Nexlori.exe")
+    monkeypatch.setenv("_MEIPASS2", "C:/Temp/_MEI123")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(updater, "can_self_update", lambda *_a: True)
+    calls = []
+    monkeypatch.setattr("subprocess.Popen", lambda args, **kw: calls.append((args, kw)))
+    staged = tmp_path / "Nexlori.exe.pending"
+    staged.write_bytes(b"MZ")
+    for options, flag in (({}, "1"), ({"relaunch": False}, "0"), ({"background": True}, "2")):
+        assert updater.start_windows_self_update(staged, "https://example.test/", target_exe=tmp_path / "Nexlori.exe", **options)
+        args, kw = calls.pop()
+        assert args[args.index("-Relaunch") + 1] == flag
+        assert not [k for k in kw["env"] if k.upper().startswith(("_PYI_", "_MEIPASS"))]
+        assert kw["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1" and "PATH" in {k.upper() for k in kw["env"]}

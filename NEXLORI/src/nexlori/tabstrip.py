@@ -17,6 +17,7 @@ from .animations import Motion, _Track, ring_pixmap
 from .core.themes import Theme
 
 SPINNER_FRAMES = 24
+TAB_MAX, TAB_MIN, TAB_HEIGHT = 220, 72, 34
 
 
 class FluidTabBar(QTabBar):
@@ -26,6 +27,8 @@ class FluidTabBar(QTabBar):
         super().__init__(parent)
         self.motion = Motion("off")
         self._accent = QColor("#8AB4FF")
+        self._divider = QColor("#555555")
+        self.available_width = None  # Funktion der Titelleiste: so viel Platz haben alle Tabs zusammen
         self._from = QRectF()
         self._slide = 1.0
         self._glow = 0.0
@@ -40,8 +43,27 @@ class FluidTabBar(QTabBar):
 
     def set_look(self, theme: Theme, motion: Motion) -> None:
         self._accent = QColor(theme.accent)
+        self._divider = QColor(theme.fg)
+        self._divider.setAlphaF(0.22)
         self.motion = motion
         self.update()
+
+    def _tab_width(self) -> int:
+        """Gleich breite Tabs wie in anderen Browsern: normal 220 px, bei vielen Tabs schmaler."""
+        room = self.available_width() if self.available_width is not None else self.width()
+        return max(TAB_MIN, min(TAB_MAX, int(room / max(1, self.count()))))
+
+    def tabSizeHint(self, _index: int) -> QSize:  # noqa: N802
+        return QSize(self._tab_width(), TAB_HEIGHT)
+
+    def minimumTabSizeHint(self, _index: int) -> QSize:  # noqa: N802
+        return QSize(TAB_MIN, TAB_HEIGHT)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self._tab_width() * max(1, self.count()), TAB_HEIGHT)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(TAB_MIN, TAB_HEIGHT)
 
     def indicator_rect(self) -> QRectF:
         """Aktuelle Lage der Akzentlinie. Das Ziel wird jedes Mal neu gelesen und folgt so Titeländerungen."""
@@ -61,11 +83,13 @@ class FluidTabBar(QTabBar):
 
     def tabInserted(self, index: int) -> None:  # noqa: N802
         super().tabInserted(index)
+        self.updateGeometry()
         self._glow_index = index
         self._glow_track.go(1.0, 0.0, self.motion.ms(650))
 
     def tabRemoved(self, index: int) -> None:  # noqa: N802
         super().tabRemoved(index)
+        self.updateGeometry()
         self._glow_index = -1
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -81,8 +105,15 @@ class FluidTabBar(QTabBar):
         rect = self.indicator_rect()
         self._painted = rect
         if not rect.isNull():
-            painter.setBrush(self._accent)
-            painter.drawRoundedRect(QRectF(rect.left() + 6, rect.bottom() - 2.5, max(4.0, rect.width() - 14), 2.5), 1.2, 1.2)
+            painter.setBrush(self._accent)  # oben, damit der aktive Tab unten nahtlos in die Leiste übergeht
+            painter.drawRoundedRect(QRectF(rect.left() + 10, rect.top(), max(4.0, rect.width() - 22), 2.5), 1.2, 1.2)
+        current = self.currentIndex()
+        painter.setBrush(self._divider)
+        for index in range(self.count()):
+            if index in (current, current - 1):
+                continue
+            tab = QRectF(self.tabRect(index))
+            painter.drawRect(QRectF(tab.right() - 1, tab.top() + 9, 1, tab.height() - 17))
         painter.end()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802

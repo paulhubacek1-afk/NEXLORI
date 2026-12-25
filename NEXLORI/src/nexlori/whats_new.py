@@ -70,12 +70,12 @@ def whats_new_page_html(theme, current: str, *, animation: bool = True, changelo
     if not cards:
         cards.append('<div class="card">Das Änderungsprotokoll ist in dieser Version nicht enthalten.</div>')
     body = f"""<style>
-summary {{ cursor:pointer; font-size:18px; }} summary strong {{ color:{theme.accent}; margin-right:6px; }}
+.card {{ margin-top:12px; }} summary {{ cursor:pointer; font-size:17px; font-weight:600; }} summary strong {{ color:{theme.accent}; margin-right:6px; }}
 h3 {{ font-size:15px; margin:18px 0 6px; }} li {{ margin:7px 0; line-height:1.6; }} ul {{ padding-left:20px; margin:0; }}
 code {{ background:{theme.bg}; border-radius:6px; padding:1px 6px; }}
 </style>
-<div class="eyebrow">Was ist neu</div><h1>Nexlori {html.escape(current)}</h1>
-<p>Die wichtigsten Änderungen der letzten Versionen.</p>{''.join(cards)}
-<p><a class="button" href="nexlori://browser/home">Zur Startseite</a>
-<a class="button secondary" href="{REPOSITORY_URL}/releases">Alle Versionen auf GitHub</a></p>"""
+<h1>Was ist neu?</h1><p class="lead">Du verwendest Nexlori {html.escape(current)}.</p>{''.join(cards)}
+
+<div class="row"><a class="button" href="nexlori://browser/home">Zur Startseite</a>
+<a class="button secondary" href="{REPOSITORY_URL}/releases">Alle Versionen auf GitHub</a></div>"""
     return _shell(theme, "Was ist neu", body, animation=animation)

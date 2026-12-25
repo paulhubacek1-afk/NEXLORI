@@ -149,7 +149,8 @@ def test_download_rejects_tiny_or_unknown_lists(monkeypatch):
             return False
 
         def read(self, _size):
-            return self.payload
+            payload, self.payload = self.payload, b""
+            return payload
 
     monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: FakeResponse(b"0.0.0.0 ads.example\n"))
     with pytest.raises(FilterListError, match="wenige"):
@@ -157,6 +158,8 @@ def test_download_rejects_tiny_or_unknown_lists(monkeypatch):
     big = "\n".join(f"0.0.0.0 ads{i}.example" for i in range(100)).encode()
     monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: FakeResponse(big))
     assert len(download_filter_list("pgl")) == 100
+    with pytest.raises(FilterListError, match="abgebrochen"):
+        download_filter_list("pgl", should_stop=lambda: True)
     with pytest.raises(FilterListError):
         download_filter_list("evil")
 
