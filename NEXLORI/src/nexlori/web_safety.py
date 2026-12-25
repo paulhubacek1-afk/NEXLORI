@@ -1,13 +1,14 @@
 """Local safety helpers and self-contained HTML pages for Nexlori."""
 from __future__ import annotations
 
+import hashlib
 import html
 import ipaddress
 import re
 from urllib.parse import quote, urlsplit
 
-
-import hashlib
+from .core.themes import relative_luminance
+from .start_page import logo_svg
 
 # URL rules are stored as SHA-256 fingerprints so this protective filter does not publish adult URLs.
 _BLOCKED_HOST_HASHES = {
@@ -104,52 +105,66 @@ def normalize_home_target(value: str) -> str:
     return parts._replace(netloc=netloc, path=path, fragment="").geturl()
 
 
-def _palette(theme) -> dict[str, str]:
-    return {
-        "bg": theme.bg, "surface": theme.surface, "fg": theme.fg,
-        "accent": theme.accent, "stripes": ", ".join(theme.stripes or (theme.accent,)),
-    }
-
-
 def _shell(theme, title: str, body: str, *, animation: bool = True) -> str:
-    p = _palette(theme)
+    """Gemeinsamer Rahmen der eingebauten Seiten, im selben Stil wie die Startseite."""
     animation_css = """
-@keyframes rise { from { opacity:0; transform:translateY(12px) } to { opacity:1; transform:translateY(0) } }
-.card { animation:rise .36s ease-out both; }
-a,button,.card { transition:transform .18s ease,border-color .18s ease,background .18s ease; }
-a:hover,button:hover { transform:translateY(-2px); }
+@keyframes rise { from { opacity:0; transform:translateY(8px) } to { opacity:1; transform:none } }
+main > * { animation:rise .32s ease-out both; }
+a,button,.tile,.tile-icon { transition:background .18s ease,border-color .18s ease,transform .18s ease; }
+.tile:hover .tile-icon { transform:scale(1.06); }
 """ if animation else "*,*::before,*::after { animation:none !important; transition:none !important; }"
     return f"""<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)} · Nexlori</title>
 <style>
-:root {{ color-scheme: {'light' if p['bg'].upper() in ('#FFFFFF','#F4F1EA') else 'dark'}; }}
+:root {{ color-scheme:{'light' if relative_luminance(theme.bg) >= 0.5 else 'dark'}; }}
 * {{ box-sizing:border-box }}
-body {{ margin:0; min-height:100vh; overflow-x:hidden; background:{p['bg']}; color:{p['fg']}; font:16px 'Segoe UI',sans-serif; }}
-.top {{ height:5px; background:linear-gradient(90deg,{p['stripes']}); background-size:200% 100%; animation:flow 10s ease-in-out infinite alternate; }}
-@keyframes flow {{ from {{ background-position:0 0 }} to {{ background-position:100% 0 }} }}
-main {{ width:min(920px,92vw); margin:0 auto; padding:42px 0 54px; }}
-.eyebrow {{ color:{p['accent']}; text-transform:uppercase; letter-spacing:.18em; font-size:11px; font-weight:800; }}
-h1 {{ margin:12px 0 9px; font-size:clamp(32px,5vw,54px); line-height:1.06; letter-spacing:-.04em; }}
-p {{ opacity:.84; line-height:1.65; }}
-.card {{ border:1px solid {p['accent']}55; background:{p['surface']}; border-radius:18px; padding:20px; margin:14px 0; }}
-.grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-top:20px; }}
-.tile {{ display:block; color:{p['fg']}; text-decoration:none; border:1px solid {p['surface']}; background:{p['surface']}; padding:18px; border-radius:16px; }}
-.tile:hover {{ border-color:{p['accent']}; }}
-a.button,button {{ display:inline-flex; align-items:center; justify-content:center; min-height:42px; margin:4px 6px 4px 0; padding:10px 16px; border-radius:12px; border:1px solid {p['accent']}80; background:{p['accent']}; color:{p['bg']}; text-decoration:none; font:700 14px 'Segoe UI',sans-serif; cursor:pointer; }}
-a.secondary,button.secondary {{ background:transparent; color:{p['fg']}; border-color:{p['accent']}55; }}
-input,select {{ min-width:0; width:100%; padding:12px 13px; border-radius:11px; border:1px solid {p['accent']}70; color:{p['fg']}; background:{p['bg']}; font:inherit; }}
-label {{ display:block; font-size:13px; opacity:.85; margin:12px 0 5px; }}
-.muted,small {{ opacity:.67; font-size:13px; line-height:1.55; }}
-.icon {{ color:{p['accent']}; font-size:24px; margin-bottom:8px; }}
-footer {{ margin-top:28px; opacity:.55; font-size:12px; }}
+body {{ margin:0; min-height:100vh; overflow-x:hidden; background:{theme.bg}; color:{theme.fg}; font:15px/1.6 'Segoe UI',sans-serif; }}
+.head {{ display:flex; align-items:center; gap:10px; width:min(860px,92vw); margin:0 auto; padding:22px 0 0; }}
+.head a {{ display:flex; align-items:center; gap:10px; color:{theme.fg}; text-decoration:none; font-size:18px; font-weight:700; letter-spacing:-.02em; }}
+.head svg {{ width:24px; height:24px; }}
+main {{ width:min(860px,92vw); margin:0 auto; padding:34px 0 60px; }}
+h1 {{ margin:0 0 8px; font-size:34px; line-height:1.15; letter-spacing:-.03em; overflow-wrap:anywhere; }}
+h2 {{ margin:34px 0 12px; font-size:19px; letter-spacing:-.01em; }}
+p {{ margin:0 0 10px; max-width:68ch; }}
+.lead {{ font-size:16px; opacity:.82; }}
+.card {{ background:{theme.surface}; border-radius:14px; padding:20px 22px; margin:22px 0 0; }}
+.card h2 {{ margin:0 0 6px; }}
+.card p:last-child {{ margin-bottom:0; }}
+.grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(255px,1fr)); gap:10px; margin-top:22px; }}
+h2 + .grid {{ margin-top:0; }}
+.grid.two {{ grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr)); }}
+.tile {{ display:flex; align-items:center; gap:14px; padding:14px 16px; border-radius:14px; color:{theme.fg}; background:{theme.surface}; text-decoration:none; }}
+.tile:hover {{ background:{theme.accent}26; }}
+.tile-icon {{ flex:none; display:grid; place-items:center; width:42px; height:42px; border-radius:50%; background:{theme.bg}; color:{theme.accent}; font-size:18px; font-weight:700; }}
+.tile strong,.tile small {{ display:block; line-height:1.4; }}
+.row {{ display:flex; flex-wrap:wrap; gap:8px; margin-top:18px; }}
+a.button,button {{ display:inline-flex; align-items:center; justify-content:center; min-height:40px; padding:8px 20px; border:0; border-radius:20px; background:{theme.accent}; color:{theme.bg}; text-decoration:none; font:600 14px 'Segoe UI',sans-serif; cursor:pointer; }}
+a.button:hover,button:hover {{ filter:brightness(1.08); }}
+a.secondary,button.secondary {{ background:transparent; color:{theme.fg}; box-shadow:inset 0 0 0 1px {theme.fg}40; }}
+a.secondary:hover,button.secondary:hover {{ background:{theme.fg}14; filter:none; }}
+input,select {{ width:100%; min-width:0; height:42px; padding:0 14px; border-radius:10px; border:1px solid {theme.fg}38; color:{theme.fg}; background:{theme.bg}; font:inherit; }}
+input:focus,select:focus {{ outline:2px solid {theme.accent}; outline-offset:-1px; border-color:transparent; }}
+a:focus-visible,button:focus-visible,summary:focus-visible {{ outline:2px solid {theme.accent}; outline-offset:2px; }}
+label {{ display:block; font-size:13px; margin:0 0 5px; }}
+.fields {{ display:grid; grid-template-columns:130px 1fr 170px; gap:12px; margin-bottom:16px; }}
+@media (max-width:640px) {{ .fields {{ grid-template-columns:1fr; }} }}
+.muted,small {{ opacity:.72; font-size:13px; }}
 {animation_css}
-@media (prefers-reduced-motion:reduce) {{ *,*::before,*::after {{ animation:none !important; transition:none !important; scroll-behavior:auto !important; }} }}
-</style></head><body><div class="top"></div><main>{body}<footer>Nexlori · Lokale Seite · Deine Daten bleiben auf deinem Gerät</footer></main></body></html>"""
+@media (prefers-reduced-motion:reduce) {{ *,*::before,*::after {{ animation:none !important; transition:none !important; }} }}
+</style></head><body><header class="head"><a href="nexlori://browser/home" title="Zur Startseite">{logo_svg(theme)}Nexlori</a></header>
+<main>{body}</main></body></html>"""
 
 
-def error_page_html(theme, kind: str, url: str, detail: str = "") -> str:
-    """Distinct, privacy-friendly error pages; offline mode includes a tiny offline game."""
+def _tile(href: str, symbol: str, title: str, hint: str) -> str:
+    return (
+        f'<a class="tile" href="{href}"><span class="tile-icon" aria-hidden="true">{symbol}</span>'
+        f"<span><strong>{title}</strong><small>{hint}</small></span></a>"
+    )
+
+
+def error_page_html(theme, kind: str, url: str, detail: str = "", *, animation: bool = True) -> str:
+    """Eigene Fehlerseiten; ohne Verbindung mit Link zum eingebauten Spiel."""
     target = html.escape(url, quote=True)
     encoded_target = quote(url, safe="")
     detail_html = f"<p class='muted'>{html.escape(detail[:320])}</p>" if detail else ""
@@ -164,86 +179,58 @@ def error_page_html(theme, kind: str, url: str, detail: str = "") -> str:
         "generic": ("Seitenfehler", "Die Seite konnte nicht geladen werden", "Nexlori konnte den Seiteninhalt nicht öffnen."),
     }
     title, heading, desc = pages.get(kind, pages["generic"])
-    game = ""
-    if kind == "offline":
-        game = """
-<div class="card"><h2>Offline-Run</h2><p class="muted">Drücke Leertaste, Pfeil nach oben oder tippe auf das Spielfeld, um zu springen.</p>
-<canvas id="game" width="820" height="180" style="display:block;width:100%;height:auto;border-radius:12px;background:rgba(127,127,127,.08);touch-action:manipulation" aria-label="Offline-Spiel"></canvas>
-<p id="score" class="muted">Punkte: 0 · Bestwert nur für diese Runde</p>
-<button id="restart" class="secondary" type="button">Neu starten</button></div>
-<script>
-(() => {
- const canvas=document.getElementById('game'), ctx=canvas.getContext('2d'), scoreNode=document.getElementById('score');
- if(!ctx) return;
- let playerY=0, velocity=0, obstacles=[], frame=0, score=0, running=true, best=0;
- const ground=145;
- function reset(){playerY=0;velocity=0;obstacles=[];frame=0;score=0;running=true;loop();}
- function jump(){if(playerY===0){velocity=-10.5;}}
- function tick(){
-   ctx.clearRect(0,0,canvas.width,canvas.height); ctx.strokeStyle=getComputedStyle(document.body).color;ctx.globalAlpha=.4;
-   ctx.beginPath();ctx.moveTo(0,ground+17);ctx.lineTo(canvas.width,ground+17);ctx.stroke();ctx.globalAlpha=1;
-   velocity+=.48;playerY=Math.min(0,playerY+velocity);if(playerY===0)velocity=0;
-   ctx.fillStyle=getComputedStyle(document.body).color;ctx.fillRect(64,ground+playerY-25,22,25);
-   if(frame%78===0)obstacles.push({x:canvas.width+10,h:18+Math.random()*20});
-   obstacles.forEach(o=>{o.x-=5.2;ctx.fillRect(o.x,ground+17-o.h,14,o.h);});
-   obstacles=obstacles.filter(o=>o.x>-20);score+=1;frame++;
-   const hit=obstacles.some(o=>o.x<83&&o.x+14>64&&ground+playerY>ground+17-o.h);
-   if(hit){running=false;ctx.fillText('Runde beendet · Neustart drücken',canvas.width/2-100,62);best=Math.max(best,score);scoreNode.textContent='Punkte: '+score+' · Bestwert: '+best;return;}
-   scoreNode.textContent='Punkte: '+score+' · Bestwert: '+Math.max(best,score);
- }
- function loop(){if(!running)return;tick();requestAnimationFrame(loop);}
- window.addEventListener('keydown',e=>{if(e.code==='Space'||e.code==='ArrowUp'){e.preventDefault();jump();}});
- canvas.addEventListener('pointerdown',jump);document.getElementById('restart').addEventListener('click',reset);loop();
-})();
-</script>"""
-    body = f"""<span class="eyebrow">Nexlori · {html.escape(title)}</span><h1>{html.escape(heading)}</h1>
-<p>{html.escape(desc)}</p>{detail_html}<div class="card"><div class="muted">Adresse</div><strong>{target}</strong></div>
-<a class="button" href="nexlori://browser/retry?url={encoded_target}">Erneut versuchen</a>
-<a class="button secondary" href="nexlori://browser/home">Zur Startseite</a>{game}"""
-    return _shell(theme, title, body)
+    game = '<a class="button secondary" href="nexlori://game">Solange Snake spielen</a>' if kind == "offline" else ""
+    body = f"""<h1>{html.escape(heading)}</h1><p class="lead">{html.escape(desc)}</p>{detail_html}
+<div class="card"><small>Adresse</small><p style="overflow-wrap:anywhere"><strong>{target}</strong></p></div>
+<div class="row"><a class="button" href="nexlori://browser/home">Zur Startseite</a>
+<a class="button secondary" href="nexlori://browser/retry?url={encoded_target}">Erneut versuchen</a>{game}</div>"""
+    return _shell(theme, title, body, animation=animation)
 
 
-def addons_page_html(theme) -> str:
-    body = """<span class="eyebrow">Nexlori · Erweiterungen</span><h1>Dein Browser. Deine Add-ons.</h1>
-<p>Installiere zusätzliche Erweiterungen aus ZIP-Dateien oder entpackten Ordnern. Nexlori unterstützt derzeit Chromium-Manifest-V3. Lies vor jeder Installation die angeforderten Berechtigungen.</p>
-<div class="grid">
-<a class="tile" href="nexlori://addons/builtin"><div class="icon">✦</div><strong>Nexlori-Add-ons</strong><p class="muted">Eingebaute Add-ons: dunkle Seiten, Lesemodus, Saubere Links und mehr.</p></a>
-<a class="tile" href="nexlori://addons/install-zip"><div class="icon">＋</div><strong>ZIP installieren</strong><p class="muted">Ein Add-on-Paket von deinem Computer auswählen.</p></a>
-<a class="tile" href="nexlori://addons/install-folder"><div class="icon">▣</div><strong>Ordner installieren</strong><p class="muted">Einen bereits entpackten Add-on-Ordner mit manifest.json auswählen.</p></a>
-<a class="tile" href="nexlori://addons/manage"><div class="icon">⚙</div><strong>Installierte Add-ons</strong><p class="muted">Erweiterungen aktivieren, deaktivieren oder entfernen.</p></a>
+def addons_page_html(theme, *, animation: bool = True) -> str:
+    body = f"""<h1>Add-ons</h1>
+<p class="lead">Erweitere Nexlori mit eingebauten Add-ons oder eigenen Chromium-Erweiterungen (Manifest V3).</p>
+<div class="grid two">
+{_tile("nexlori://addons/builtin", "✦", "Nexlori-Add-ons", "Dunkle Seiten, Lesemodus, Saubere Links")}
+{_tile("nexlori://addons/manage", "⚙", "Installierte Add-ons", "Aktivieren, ausschalten, entfernen")}
+{_tile("nexlori://addons/install-zip", "+", "ZIP installieren", "Paket vom Computer auswählen")}
+{_tile("nexlori://addons/install-folder", "▤", "Ordner installieren", "Entpackter Ordner mit manifest.json")}
 </div>
-<div class="card"><strong>Projektseiten</strong><p class="muted">Diese Quellen öffnen die Projektseite im Web. Nexlori installiert nichts automatisch; du musst das Paket selbst auswählen und bestätigen.</p>
-<a class="button secondary" href="https://github.com/darkreader/darkreader/releases">Dark Reader</a>
+<h2>Bekannte Projekte</h2>
+<p>Die Links öffnen die Downloadseite des Projekts. Lade dort das Paket herunter und installiere es danach hier als ZIP.</p>
+<div class="row"><a class="button secondary" href="https://github.com/darkreader/darkreader/releases">Dark Reader</a>
 <a class="button secondary" href="https://github.com/ajayyy/SponsorBlock/releases">SponsorBlock</a>
-<a class="button secondary" href="https://github.com/ClearURLs/Addon/releases">ClearURLs</a>
-</div>
-<div class="card"><strong>Wichtig</strong><p class="muted">Erweiterungen können deine geöffneten Websites lesen oder verändern. Installiere nur Pakete, denen du vertraust. Manche Chrome-Web-Store-Erweiterungen sind mit Qt WebEngine nicht kompatibel.</p></div>"""
-    return _shell(theme, "Add-ons", body)
+<a class="button secondary" href="https://github.com/ClearURLs/Addon/releases">ClearURLs</a></div>
+<div class="card"><h2>Vor dem Installieren</h2><p>Erweiterungen können geöffnete Websites lesen und verändern. Installiere nur Pakete, denen du vertraust, und prüfe die angeforderten Berechtigungen. Manche Erweiterungen aus dem Chrome Web Store funktionieren in Nexlori nicht.</p></div>"""
+    return _shell(theme, "Add-ons", body, animation=animation)
 
 
-def home_network_page_html(theme) -> str:
-    body = """<span class="eyebrow">Nexlori · Heimnetz</span><h1>Deine Geräte zuhause.</h1>
-<p>Öffne die Verwaltungsseite deines Routers, NAS, Druckers oder Smart-Home-Servers. Gib eine bekannte private IP-Adresse oder einen lokalen Gerätenamen ein. Nexlori scannt dein Netzwerk nicht automatisch.</p>
-<div class="card"><form id="device-form">
-<label for="scheme">Verbindung</label><select id="scheme"><option value="http://">HTTP</option><option value="https://">HTTPS</option></select>
-<label for="host">Lokale Adresse</label><input id="host" autocomplete="off" placeholder="z. B. 192.168.178.1 oder nas.local" required>
-<label for="port">Port (optional)</label><input id="port" inputmode="numeric" placeholder="leer lassen für Standard-Port">
-<button type="submit">Gerät öffnen</button></form><p id="feedback" class="muted"></p></div>
+def home_network_page_html(theme, *, animation: bool = True) -> str:
+    def device(address: str, symbol: str, title: str, hint: str) -> str:
+        return _tile("nexlori://home-network/open?target=" + quote(f"http://{address}/", safe=""), symbol, title, hint)
+
+    body = f"""<h1>Heimnetz</h1>
+<p class="lead">Öffne die Oberfläche von Router, NAS, Drucker oder Smart Home. Nexlori durchsucht dein Netzwerk nicht.</p>
+<div class="card"><form id="device-form"><div class="fields">
+<div><label for="scheme">Verbindung</label><select id="scheme"><option value="http://">HTTP</option><option value="https://">HTTPS</option></select></div>
+<div><label for="host">Adresse im Heimnetz</label><input id="host" autocomplete="off" placeholder="192.168.178.1 oder nas.local" required></div>
+<div><label for="port">Port (optional)</label><input id="port" inputmode="numeric" placeholder="Standard"></div></div>
+<button type="submit">Gerät öffnen</button> <span id="feedback" class="muted" role="status"></span></form></div>
 <h2>Häufige Geräte</h2><div class="grid">
-<a class="tile" href="nexlori://home-network/open?target=http%3A%2F%2Ffritz.box%2F"><div class="icon">⌁</div><strong>FRITZ!Box</strong><small>http://fritz.box</small></a>
-<a class="tile" href="nexlori://home-network/open?target=http%3A%2F%2F192.168.178.1%2F"><div class="icon">⌂</div><strong>Router · 192.168.178.1</strong><small>Übliche lokale Router-Adresse</small></a>
-<a class="tile" href="nexlori://home-network/open?target=http%3A%2F%2F192.168.0.1%2F"><div class="icon">⌂</div><strong>Router · 192.168.0.1</strong><small>Alternative lokale Router-Adresse</small></a>
-<a class="tile" href="nexlori://home-network/open?target=http%3A%2F%2Fhomeassistant.local%2F"><div class="icon">⌘</div><strong>Home Assistant</strong><small>homeassistant.local</small></a>
-<a class="tile" href="nexlori://home-network/open?target=http%3A%2F%2Fnas.local%2F"><div class="icon">▤</div><strong>NAS</strong><small>nas.local</small></a>
-<a class="tile" href="nexlori://home-network/open?target=http%3A%2F%2Fprinter.local%2F"><div class="icon">▧</div><strong>Drucker</strong><small>printer.local</small></a>
-</div><div class="card"><strong>Verbindung geht nicht?</strong><p class="muted">Geräte müssen im selben WLAN/LAN erreichbar sein. Manche Geräte verwenden einen anderen Namen, eine andere IP oder HTTPS. Schaue in der Router-App nach der Geräteadresse.</p></div>
+{device("fritz.box", "F", "FRITZ!Box", "fritz.box")}
+{device("192.168.178.1", "⌂", "Router", "192.168.178.1")}
+{device("192.168.0.1", "⌂", "Router", "192.168.0.1")}
+{device("homeassistant.local", "H", "Home Assistant", "homeassistant.local")}
+{device("nas.local", "▤", "NAS", "nas.local")}
+{device("printer.local", "▧", "Drucker", "printer.local")}
+</div><div class="card"><h2>Gerät nicht erreichbar?</h2><p>Dein Computer muss im selben WLAN oder LAN sein. Manche Geräte haben einen anderen Namen, eine andere IP-Adresse oder brauchen HTTPS. Die richtige Adresse steht meist in der Router-Oberfläche.</p></div>
 <script>
-document.getElementById('device-form').addEventListener('submit',e=>{
+document.getElementById('device-form').addEventListener('submit',e=>{{
  e.preventDefault();let h=document.getElementById('host').value.trim(),p=document.getElementById('port').value.trim(),s=document.getElementById('scheme').value;
- if(!h||/\\s|@|\\/|#/.test(h)){document.getElementById('feedback').textContent='Bitte nur IP-Adresse oder lokalen Hostnamen eingeben.';return;}
- if(p && (!/^\\d{1,5}$/.test(p)||+p<1||+p>65535)){document.getElementById('feedback').textContent='Der Port muss zwischen 1 und 65535 liegen.';return;}
+ if(!h||/\\s|@|\\/|#/.test(h)){{document.getElementById('feedback').textContent='Bitte nur IP-Adresse oder lokalen Hostnamen eingeben.';return;}}
+ if(p && (!/^\\d{{1,5}}$/.test(p)||+p<1||+p>65535)){{document.getElementById('feedback').textContent='Der Port muss zwischen 1 und 65535 liegen.';return;}}
  const target=s+h+(p?':'+p:'')+'/';
  location.href='nexlori://home-network/open?target='+encodeURIComponent(target);
-});
+}});
 </script>"""
-    return _shell(theme, "Heimnetz", body)
+    return _shell(theme, "Heimnetz", body, animation=animation)

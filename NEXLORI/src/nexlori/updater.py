@@ -24,8 +24,9 @@ RELEASES_API = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100
 RELEASES_PAGE = f"https://github.com/{REPOSITORY}/releases"
 PENDING_MANIFEST = "pending-update.json"
 STATE_FILE = "update-state.json"
-PERIODIC_CHECK_SECONDS = 6 * 3600
-RETRY_CHECK_SECONDS = 15 * 60  # nach einem Fehler (z. B. offline beim Start) nicht sechs Stunden warten
+PERIODIC_CHECK_SECONDS = 3 * 3600
+RETRY_CHECK_SECONDS = 15 * 60  # nach einem Fehler (z. B. offline beim Start) nicht drei Stunden warten
+IDLE_INSTALL_SECONDS = 60  # so lange muss Nexlori im Infobereich liegen, bevor ein Update still installiert wird
 DOWNLOAD_ATTEMPTS = 3
 MAX_EXE_BYTES = 400 * 1024 * 1024
 VERSION_PATTERN = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+]build[.-](\d+))?$", re.IGNORECASE)
@@ -383,9 +384,11 @@ try {
   Remove-Item -LiteralPath $ManifestPath -Force -ErrorAction SilentlyContinue
   Log "Update erfolgreich installiert."
   if ($Relaunch -eq 1) { Start-Process -FilePath $TargetPath }
+  if ($Relaunch -eq 2) { Start-Process -FilePath $TargetPath -ArgumentList '--background' }
 } catch {
   Log ("Update fehlgeschlagen: " + $_.Exception.Message)
   Remove-Item -LiteralPath ($TargetPath + '.new') -Force -ErrorAction SilentlyContinue
+  if ($Relaunch -eq 2) { try { Start-Process -FilePath $TargetPath -ArgumentList '--background' } catch {} }
   if ($Relaunch -eq 1) {
     try { Start-Process -FilePath $TargetPath } catch {}
     try { Start-Process -FilePath $ReleaseUrl } catch {}
@@ -394,12 +397,24 @@ try {
 """
 
 
+def _helper_environment() -> dict[str, str]:
+    """Umgebung ohne PyInstaller-Interna.
+
+    Der Helfer startet das neue Nexlori am selben Pfad. Mit geerbten ``_PYI_*``-Werten hielte es sich für einen
+    Unterprozess der alten Version und suchte deren bereits gelöschten Entpackordner.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("_PYI_") and k.upper() != "_MEIPASS2"}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def start_windows_self_update(
     staged_exe: str | Path,
     release_url: str,
     *,
     target_exe: str | Path | None = None,
     relaunch: bool = True,
+    background: bool = False,
 ) -> bool:
     """Start a helper which waits for Nexlori to exit, replaces its EXE and optionally relaunches it."""
     target = Path(target_exe or sys.executable).resolve()
@@ -430,8 +445,9 @@ def start_windows_self_update(
                 "-ManifestPath", str(staged.parent / PENDING_MANIFEST),
                 "-LogPath", str(log_path),
                 "-ReleaseUrl", release_url,
-                "-Relaunch", "1" if relaunch else "0",
+                "-Relaunch", ("2" if background else "1") if relaunch else "0",
             ],
+            env=_helper_environment(),
             close_fds=True,
             creationflags=creationflags,
         )

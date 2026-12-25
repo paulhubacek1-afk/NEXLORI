@@ -1,6 +1,6 @@
 # Nexlori – Änderungsprotokoll
 
-## 1.7.0 – Klassische Browser-Oberfläche
+## 1.7.0 – Klassische Browser-Oberfläche und neue Arcade
 
 ### Neue Oberfläche
 - Gleich breite Tabs, das Plus sitzt direkt hinter dem letzten Tab. Rechtsklick auf einen Tab öffnet ein Menü zum Duplizieren und Schließen.
@@ -11,6 +11,22 @@
 - Neue Tab-Seite mit Logo, Suchfeld und runden Schnellzugriffen.
 - Spotify, Website-Farben und Themes stehen im Menü und in den Einstellungen; über „Browserleiste anpassen“ kommen die Knöpfe zurück.
 - Der Farbhintergrund der Startseite ist dezenter; Uhrzeit und Begrüßung sind entfallen.
+- Add-ons, Heimnetz, Fehlerseiten und „Was ist neu?“ sehen jetzt aus wie die Startseite.
+
+### Nexlori Arcade
+- Snake komplett neu: flüssige Bewegung, drei Spielarten (Klassisch, Endlos, Turbo), Kombos und goldene Äpfel.
+- Das Spiel übernimmt dein Theme. Bei Themes mit Streifen bekommt die Schlange deren Farben.
+- Rekorde werden jetzt wirklich gespeichert, für jede Spielart einzeln.
+- Zu finden auf der Startseite, im Menü und unter `nexlori://game`.
+
+### Updates
+- Ein geladenes Update installiert sich, sobald Nexlori eine Minute unbenutzt im Infobereich liegt. Bisher wartete es, bis jemand „Beenden“ wählte. Musik und Downloads werden nicht unterbrochen.
+- Der Neustart nach einem Update konnte scheitern, weil die neue Version Pfade der alten übernahm.
+- Nexlori sucht alle drei statt alle sechs Stunden nach Updates.
+
+### Behoben
+- Ein zweiter Start öffnet kein zweites Nexlori mehr, sondern holt das laufende Fenster nach vorn. Links aus anderen Programmen öffnen sich dort als Tab.
+- Absturz beim Beenden, während noch Filterlisten geladen wurden.
 
 ## 1.6.0 – Neue Animationen und Update-Center
 

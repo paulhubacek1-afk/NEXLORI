@@ -38,6 +38,13 @@ def app():
     return application
 
 
+@pytest.fixture(autouse=True)
+def no_filter_downloads(monkeypatch):
+    def offline(*_args, **_kwargs):
+        raise qb.FilterListError("im Test ohne Internet")
+    monkeypatch.setattr(qb, "download_filter_list", offline)
+
+
 @pytest.fixture()
 def window(app, tmp_path):
     _INSTALLED_THEMES.clear()
@@ -335,7 +342,7 @@ def test_game_route_opens_the_builtin_game_from_the_address_bar(window):
     html = []
     view.page().runJavaScript("document.body.innerText", html.append)
     pump(250)
-    assert html and "Nexlori" in html[0] and "Arcade" in html[0]
+    assert html and "Snake" in html[0] and "Arcade" in html[0]
 
 
 def test_nexlor_game_alias_opens_from_address_bar_after_external_navigation(window):
@@ -352,7 +359,7 @@ def test_nexlor_game_alias_opens_from_address_bar_after_external_navigation(wind
     html = []
     view.page().runJavaScript("document.body.innerText", html.append)
     pump(250)
-    assert html and "Nexlori" in html[0] and "Arcade" in html[0]
+    assert html and "Snake" in html[0] and "Arcade" in html[0]
 
 def test_internal_pages_survive_theme_change_and_reload(start_window):
     window = start_window
@@ -481,7 +488,7 @@ def test_update_runs_from_check_to_restart_and_keeps_tabs(window, monkeypatch):
     assert window._update_center.button.text() == "Jetzt neu starten"
 
     started = []
-    monkeypatch.setattr(qb, "start_windows_self_update", lambda path, url, relaunch: started.append(relaunch) or True)
+    monkeypatch.setattr(qb, "start_windows_self_update", lambda path, url, relaunch, background: started.append(relaunch) or True)
     monkeypatch.setattr(QApplication, "quit", staticmethod(lambda: None))
     game = window.new_tab(start_page=False)
     window._show_internal_page(game, "nexlori://game")
@@ -701,3 +708,87 @@ def test_reload_button_stops_loading_and_tab_menu_closes_others(window):
     window.new_tab()
     window._close_other_tabs(keep)
     assert window.tabs.count() == 1 and window.current_view() is keep
+
+
+# ------------------------------------------------------------------ 1.7: Arcade, stille Updates, eine Instanz
+def run_js(window, code):
+    box = []
+    window.current_view().page().runJavaScript(code, box.append)
+    pump_until(lambda: bool(box), 3000)
+    return box[0] if box else None
+
+
+BOT = """(()=>{const A=window.nexloriArcade,K=(c)=>document.dispatchEvent(new KeyboardEvent('keydown',{code:c}));
+window._bot=setInterval(()=>{if(A.state!=='play')return;const h=A.snake[0],f=A.food,free=(x,y)=>x>=0&&y>=0&&x<26&&y<16&&!A.snake.some(s=>s.x===x&&s.y===y);
+const o=[['ArrowRight',1,0],['ArrowLeft',-1,0],['ArrowDown',0,1],['ArrowUp',0,-1]].filter(d=>free(h.x+d[1],h.y+d[2]))
+.sort((a,b)=>Math.abs(h.x+a[1]-f.x)+Math.abs(h.y+a[2]-f.y)-Math.abs(h.x+b[1]-f.x)-Math.abs(h.y+b[2]-f.y));if(o[0])K(o[0][0])},15)})()"""
+
+
+def test_arcade_can_be_played_and_saves_the_record(window):
+    from nexlori.core.arcade import load_scores
+    window._show_internal_page(window.current_view(), "nexlori://game")
+    assert loaded(window)
+    pump(300)
+    assert run_js(window, "nexloriArcade.state") == "menu"
+    run_js(window, "document.querySelector('[data-mode=turbo]').click();document.getElementById('start').click();1")
+    run_js(window, BOT + ";1")
+    assert pump_until(lambda: (run_js(window, "nexloriArcade.score") or 0) >= 40, 40000)
+    assert run_js(window, "nexloriArcade.snake.length") > 4
+    run_js(window, "clearInterval(_bot);document.getElementById('pause').click();1")
+    before = run_js(window, "JSON.stringify(nexloriArcade.snake)")
+    pump(400)
+    assert run_js(window, "nexloriArcade.state") == "pause" and run_js(window, "JSON.stringify(nexloriArcade.snake)") == before
+    run_js(window, "document.getElementById('resume').click();1")
+    assert pump_until(lambda: run_js(window, "nexloriArcade.state") == "over", 15000)     # ohne Steuerung: Wand
+    score = int(run_js(window, "nexloriArcade.score"))
+    assert pump_until(lambda: load_scores(window.arcade_path) == {"turbo": score}, 3000)
+    assert f'"turbo": {score}' in window._internal_page_html("nexlori://game")
+
+
+def test_websites_cannot_write_arcade_records(window):
+    from nexlori.core.arcade import MESSAGE_PREFIX
+    view = window.new_tab(start_page=False)
+    view.setHtml("<p>x</p>", QUrl("https://example.org/"))
+    pump(400)
+    record = MESSAGE_PREFIX + json.dumps({"mode": "classic", "score": 999})
+    view.page().runJavaScript(f"console.log({json.dumps(record)})")
+    pump(300)
+    assert not window.arcade_path.exists()
+
+
+def test_update_installs_itself_while_nexlori_rests_in_the_tray(window, monkeypatch):
+    started = []
+    monkeypatch.setattr(qb, "start_windows_self_update", lambda p, u, relaunch, background: started.append(background) or False)
+    window._pending_update = {"version": "99.0.0", "path": "x", "url": "https://example.test/"}
+    window._install_update_when_idle()
+    assert started == []                                    # Fenster offen: nie ungefragt neu starten
+    window.hide()
+    window._install_update_when_idle()
+    assert started == []                                    # gerade erst geschlossen
+    window._hidden_since -= 61
+    window._active_downloads = 1
+    window._install_update_when_idle()
+    assert started == []                                    # Download läuft noch
+    window._active_downloads = 0
+    window._install_update_when_idle()
+    window._install_update_when_idle()
+    assert started == [True]                                # genau ein Versuch, keine Schleife
+    window._pending_update = None
+
+
+def test_second_start_hands_over_to_the_running_window(window, tmp_path):
+    import subprocess
+    import sys
+    from nexlori.core.single_instance import InstanceServer, notify_running_instance, server_name
+    name = server_name(tmp_path / "andere.json")
+    assert not notify_running_instance(name, "", 100)
+    server = InstanceServer(name, window)
+    assert server.active
+    server.opened.connect(window.open_from_other_instance)
+    window.hide()
+    code = ("import sys;from PySide6.QtCore import QCoreApplication as A;a=A([]);"
+            "from nexlori.core.single_instance import notify_running_instance as n;sys.exit(0 if n(sys.argv[1],sys.argv[2]) else 9)")
+    process = subprocess.Popen([sys.executable, "-c", code, name, "nexlori-testwort suche"])
+    assert pump_until(lambda: process.poll() is not None, 10000)
+    assert process.returncode == 0 and window.isVisible() and window.tabs.count() == 2
+    server.close()

@@ -1,6 +1,7 @@
 """Einstiegspunkt für die Fenster-App (und den Selbsttest, den die CI gegen die gebaute .exe ausführt)."""
 from __future__ import annotations
 
+import os
 import sys
 
 from . import __version__
@@ -68,10 +69,11 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] in (["--version"], ["-V"]):
         print(f"Nexlori {__version__}")
         return 0
-    if argv[:1] == ["--legacy"]:
-        from .gui import run
+    if argv[:1] == ["--selftest-update"] and len(argv) == 2 and os.environ.get("NEXLORI_SMOKE_MARKER"):
+        # Nur für die CI: echter Austausch der laufenden EXE samt Neustart, der danach den Marker schreibt.
+        from .updater import RELEASES_PAGE, start_windows_self_update
 
-        return run(argv[1:])
+        return 0 if start_windows_self_update(argv[1], RELEASES_PAGE) else 6
     from .qt_browser import run
 
     return run(argv)

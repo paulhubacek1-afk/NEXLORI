@@ -8,6 +8,15 @@ from .core.themes import Theme, relative_luminance
 from .links import PROJECT_LINKS
 
 
+def logo_svg(theme: Theme) -> str:
+    """Das Nexlori-N, gemeinsam genutzt von Startseite, internen Seiten und Arcade."""
+    return (
+        '<svg viewBox="0 0 48 48" aria-hidden="true"><path d="M11 32V7l26 25V7" fill="none" stroke="currentColor" '
+        'stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>'
+        f'<rect x="5" y="40" width="38" height="5" rx="2.5" fill="{theme.accent}"/></svg>'
+    )
+
+
 def build_start_page(
     theme: Theme,
     search_url: str,
@@ -63,6 +72,7 @@ def build_start_page(
         tile("https://www.youtube.com/", "▶", "YouTube", "YouTube"),
         tile("https://www.wikipedia.org/", "W", "Wikipedia", "Wikipedia"),
         tile("https://github.com/", "&lt;/&gt;", "GitHub", "GitHub"),
+        tile("nexlori://game", "●", "Arcade", "Snake spielen, auch offline"),
         tile("nexlori://home-network", "⌂", "Heimnetz", "Router, NAS, Drucker und Smart Home"),
         tile("nexlori://addons", "+", "Add-ons", "Erweiterungen entdecken und verwalten"),
         tile("nexlori://settings", "⚙", "Einstellungen", "Themes, Suchmaschine und Einstellungen"),
@@ -81,10 +91,10 @@ def build_start_page(
 :root {{ color-scheme: {'light' if relative_luminance(theme.bg) >= 0.5 else 'dark'}; }}
 * {{ box-sizing:border-box }}
 body {{ margin:0; min-height:100vh; overflow-x:hidden; background:{theme.bg}; color:{theme.fg}; font:16px 'Segoe UI',sans-serif; }}
-main {{ position:relative; z-index:1; width:min(720px,92vw); margin:0 auto; padding:max(48px,13vh) 0 70px; text-align:center; }}
+main {{ position:relative; z-index:1; width:min(780px,92vw); margin:0 auto; padding:max(48px,13vh) 0 70px; text-align:center; }}
 .logo {{ display:flex; align-items:center; justify-content:center; gap:16px; margin:0 0 34px; font-size:46px; font-weight:700; letter-spacing:-.035em; line-height:1; animation:page-enter .5s cubic-bezier(.2,.8,.2,1) both; }}
 .logo svg {{ width:52px; height:52px; }}
-.bar {{ display:flex; align-items:center; gap:6px; height:54px; padding:0 6px 0 20px; background:{theme.surface}; border:1px solid {theme.fg}24; border-radius:27px; transition:border-color .2s ease,box-shadow .2s ease; animation:page-enter .5s .06s cubic-bezier(.2,.8,.2,1) backwards; }}
+.bar {{ display:flex; align-items:center; gap:6px; width:min(720px,100%); margin:0 auto; height:54px; padding:0 6px 0 20px; background:{theme.surface}; border:1px solid {theme.fg}24; border-radius:27px; transition:border-color .2s ease,box-shadow .2s ease; animation:page-enter .5s .06s cubic-bezier(.2,.8,.2,1) backwards; }}
 .bar:hover {{ box-shadow:0 3px 14px #0003; }}
 .bar:focus-within {{ border-color:{theme.accent}; box-shadow:0 4px 20px {theme.accent}24; }}
 .bar > svg {{ flex:none; width:20px; height:20px; opacity:.6; }}
@@ -97,7 +107,7 @@ button:hover {{ background:{theme.accent}26; }}
 .bookmarks-section {{ margin-top:26px; }}
 h2 {{ margin:0 0 10px; font-size:13px; font-weight:600; opacity:.7; }}
 a.tile {{ display:flex; flex-direction:column; align-items:center; gap:10px; padding:14px 6px 12px; border-radius:12px; color:{theme.fg}; text-decoration:none; transition:background .18s ease; animation:tile-enter .4s ease backwards; }}
-a.tile:nth-child(2) {{ animation-delay:.03s; }} a.tile:nth-child(3) {{ animation-delay:.06s; }} a.tile:nth-child(4) {{ animation-delay:.09s; }} a.tile:nth-child(5) {{ animation-delay:.12s; }} a.tile:nth-child(6) {{ animation-delay:.15s; }}
+a.tile:nth-child(2) {{ animation-delay:.03s; }} a.tile:nth-child(3) {{ animation-delay:.06s; }} a.tile:nth-child(4) {{ animation-delay:.09s; }} a.tile:nth-child(5) {{ animation-delay:.12s; }} a.tile:nth-child(6) {{ animation-delay:.15s; }} a.tile:nth-child(7) {{ animation-delay:.18s; }}
 a.tile:hover {{ background:{theme.surface}; }}
 .tile-icon {{ display:grid; place-items:center; width:50px; height:50px; border-radius:50%; background:{theme.surface}; color:{theme.accent}; font-size:19px; font-weight:700; transition:transform .2s ease,background .2s ease; }}
 a.tile:hover .tile-icon {{ background:{theme.bg}; transform:scale(1.06); }}
@@ -123,7 +133,7 @@ a.cta:hover {{ background:{theme.surface}; opacity:1; }}
 {motion_css}
 @media (prefers-reduced-motion:reduce) {{ *,*::before,*::after {{ animation:none !important; transition:none !important; }} }}
 </style></head><body>{aurora}{pride_visuals}<main>
-<h1 class="logo"><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M11 32V7l26 25V7" fill="none" stroke="currentColor" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/><rect x="5" y="40" width="38" height="5" rx="2.5" fill="{theme.accent}"/></svg>Nexlori</h1>
+<h1 class="logo">{logo_svg(theme)}Nexlori</h1>
 <form class="bar" id="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg><input id="query" autocomplete="off" autofocus placeholder="Suchen oder Webadresse eingeben" aria-label="Suchen oder Webadresse eingeben"><button type="submit" aria-label="Suchen" title="Suchen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16M13 5l7 7-7 7"/></svg></button></form>
 <nav class="tiles shortcuts" aria-label="Schnellzugriffe">{shortcut_markup}</nav>
 {bookmark_markup}{('<section class="projects-section"><h2>Meine Online-Projekte</h2><div class="project-grid">' + project_markup + '</div></section>') if project_markup else ''}

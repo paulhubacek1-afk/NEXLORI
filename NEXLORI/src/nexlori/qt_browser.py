@@ -76,6 +76,8 @@ from .core.adblock import (
 )
 from .core.builtin_addons import ADDONS, build_addons_script, is_enabled, reader_script
 from .core.privacy import strip_tracking_params, tabs_to_sleep, upgrade_to_https
+from .core.arcade import MESSAGE_PREFIX, SCORES_FILE, load_scores, record_score
+from .core.single_instance import InstanceServer, notify_running_instance, server_name
 from .core.session import SESSION_FILE, is_restorable, save_session, take_session
 from .core.theme_shop import ShopError, ThemeStore, default_theme_dir
 from .core.themes import (
@@ -102,7 +104,7 @@ from .update_ui import UpdateCenter
 from .whats_new import whats_new_page_html
 from .updater import (
     PERIODIC_CHECK_SECONDS, RELEASES_PAGE, RETRY_CHECK_SECONDS, can_self_update, describe_last_check,
-    installer_download_url, pending_update, read_update_state, start_windows_self_update, was_updated,
+    IDLE_INSTALL_SECONDS, installer_download_url, pending_update, read_update_state, start_windows_self_update, was_updated,
     write_update_state,
 )
 
@@ -322,6 +324,9 @@ class ShieldInterceptor(QWebEngineUrlRequestInterceptor):
             return
 
 
+_DETACHED_WORKERS: list[QThread] = []
+
+
 class FilterListWorker(QThread):
     """Downloads Shield filter lists away from the UI thread and returns the merged domain set."""
 
@@ -334,8 +339,10 @@ class FilterListWorker(QThread):
 
     def run(self) -> None:
         for list_id in self.refresh_ids:
+            if self.isInterruptionRequested():
+                return
             try:
-                self.store.store(list_id, download_filter_list(list_id))
+                self.store.store(list_id, download_filter_list(list_id, should_stop=self.isInterruptionRequested))
                 self.result_data["updated"].append(list_id)
             except (FilterListError, OSError) as exc:
                 self.result_data["errors"].append(str(exc))
@@ -361,6 +368,12 @@ class BrowserPage(QWebEnginePage):
         self.owner = owner
         self._https_origin: str | None = None  # ursprüngliche http-Adresse, solange der https-Versuch läuft
         self.permissionRequested.connect(owner._handle_site_permission)
+
+    def javaScriptConsoleMessage(self, level, message, line, source) -> None:  # noqa: N802
+        if message.startswith(MESSAGE_PREFIX):
+            self.owner.save_arcade_score(self, message)
+            return
+        super().javaScriptConsoleMessage(level, message, line, source)
 
     def createWindow(self, _window_type):  # noqa: N802
         # Website popups can be blocked or opened in a Nexlori tab from Settings.
@@ -417,8 +430,11 @@ class NexloriWindow(QMainWindow):
         self.motion = Motion(settings.animations)
         self._existing_profile = settings_path.exists()
         self.session_path = settings_path.parent / SESSION_FILE
+        self.arcade_path = settings_path.parent / SCORES_FILE
         self._relaunching = False
+        self._hidden_since: float | None = None
         self._closed_tabs: list[dict[str, str]] = []
+        self._active_downloads = 0
         self._hovered_link = ""
         self.theme_store = ThemeStore(default_theme_dir(settings_path))
         self.theme_store.load_into_registry()
@@ -512,6 +528,10 @@ class NexloriWindow(QMainWindow):
             QTimer.singleShot(10000, self._start_silent_update_check)
         if not self_test:
             QTimer.singleShot(1800, self._announce_new_version)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setInterval(20_000)
+        self._idle_timer.timeout.connect(self._install_update_when_idle)
+        self._idle_timer.start()
 
     def _render_start_page(self) -> str:
         """Build the start page with the latest saved bookmarks."""
@@ -1077,6 +1097,7 @@ class NexloriWindow(QMainWindow):
         self.more_menu.addAction("Feedback per E-Mail …", self.open_feedback_email)
         self.more_menu.addAction("Verbesserung auf GitHub melden …", self.open_feedback_github)
         self.more_menu.addSeparator()
+        self.more_menu.addAction("Nexlori Arcade", self.show_arcade)
         self.more_menu.addAction("Was ist neu?", self.show_whats_new)
         self.more_menu.addAction("Über Nexlori", self.show_about)
         self.more_menu.addAction("Beenden", self.quit_application)
@@ -2010,6 +2031,8 @@ QPushButton:disabled {{ color:{muted}; }}
         card = {"toast": self.toasts.show(target.name, "Download gestartet …", progress=0, timeout_ms=0), "percent": -1}
         card["toast"].destroyed.connect(lambda: card.update(toast=None))
 
+        self._active_downloads += 1
+
         def progressed() -> None:
             toast, total = card["toast"], download.totalBytes()
             if toast is None or toast.closing or download.state() != states.DownloadInProgress:
@@ -2025,8 +2048,14 @@ QPushButton:disabled {{ color:{muted}; }}
             )
 
         def changed(state) -> None:
+            if state == states.DownloadInProgress and card.get("ended"):  # nach einer Unterbrechung fortgesetzt
+                card["ended"] = False
+                self._active_downloads += 1
             if self._closing or state not in (states.DownloadCompleted, states.DownloadInterrupted, states.DownloadCancelled):
                 return
+            if not card.get("ended"):
+                card["ended"] = True
+                self._active_downloads -= 1
             if state == states.DownloadCompleted:
                 content, options = "Download fertig", {
                     "action": ("Ordner öffnen", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.parent)))),
@@ -2617,7 +2646,7 @@ QPushButton:disabled {{ color:{muted}; }}
             return
         view._nexlori_start = False
         view._nexlori_internal = "nexlori://blocked"
-        view.setHtml(error_page_html(self.theme, "blocked", url), QUrl("about:blank"))
+        view.setHtml(error_page_html(self.theme, "blocked", url, animation=self.motion.enabled), QUrl("about:blank"))
         if view is self.current_view():
             self.address.setText(url)
             self.address.setModified(False)
@@ -2683,7 +2712,7 @@ QPushButton:disabled {{ color:{muted}; }}
         if self._update_center is None:
             return
         on_exit = (
-            " Sonst wird es beim nächsten Beenden installiert." if self.settings.auto_update_install else ""
+            " Sonst wird es installiert, sobald du das Fenster schließt." if self.settings.auto_update_install else ""
         )
         texts = {
             "idle": (f"Nexlori {APP_VERSION}", "Hier siehst du, ob eine neue Version bereitsteht.", "Nach Updates suchen"),
@@ -2732,7 +2761,7 @@ QPushButton:disabled {{ color:{muted}; }}
         except OSError:
             pending = None
         if pending is not None and can_self_update():
-            self._set_pending_update(pending, announce=False)
+            self._set_pending_update(pending, announce=True)
 
     def _set_pending_update(self, pending: dict, *, announce: bool) -> None:
         self._pending_update = pending
@@ -2741,7 +2770,7 @@ QPushButton:disabled {{ color:{muted}; }}
         self.update_button.pulse()
         if not announce:
             return
-        later = "Es wird beim nächsten Beenden automatisch installiert." if self.settings.auto_update_install else ""
+        later = "Sonst wird es installiert, sobald du das Fenster schließt." if self.settings.auto_update_install else ""
         if self.isVisible():
             self.toasts.show(
                 f"Nexlori {version} ist bereit", later, action=("Jetzt neu starten", self.show_update_center),
@@ -2774,20 +2803,65 @@ QPushButton:disabled {{ color:{muted}; }}
             self._silent_update_check = False
             self._start_update_worker("check")
 
-    def apply_pending_update(self, *, relaunch: bool) -> bool:
+    def _install_update_when_idle(self) -> None:
+        """Installiert ein geprüftes Update, während Nexlori unbenutzt im Infobereich liegt.
+
+        Früher wartete es auf „Beenden“. Wer das Fenster nur schließt, blieb dadurch dauerhaft auf der alten Version.
+        """
+        if self.isVisible() or self._closing:
+            self._hidden_since = None
+            return
+        now = time.monotonic()
+        if self._hidden_since is None:
+            self._hidden_since = now
+        if (
+            self._pending_update is None or self._applying_update or not self.settings.auto_update_install
+            or now - self._hidden_since < IDLE_INSTALL_SECONDS or self._background_work_running()
+        ):
+            return
+        failed = read_update_state(self.update_dir).get("idle_install", "")
+        version = str(self._pending_update.get("version") or "")
+        if failed == version:
+            return  # schon einmal erfolglos versucht: keine Neustart-Schleife, der Knopf bleibt
+        try:
+            write_update_state(self.update_dir, idle_install=version)
+        except OSError:
+            return
+        self.apply_pending_update(relaunch=True, background=True)
+
+    def _background_work_running(self) -> bool:
+        """Musik, Downloads und offene Hilfsfenster werden nicht durch einen Neustart unterbrochen."""
+        if self._active_downloads or (self._spotify_popup is not None and self._spotify_popup.isVisible()):
+            return True
+        views = [self.tabs.widget(index) for index in range(self.tabs.count())]
+        if self._spotify_popup is not None:
+            views.extend(self._spotify_popup.findChildren(QWebEngineView))
+        return any(isinstance(view, QWebEngineView) and view.page().recentlyAudible() for view in views)
+
+    def open_from_other_instance(self, target: str) -> None:
+        """Ein zweiter Start landet hier: Fenster zeigen und gegebenenfalls den Link öffnen."""
+        self._show_from_tray()
+        if target.strip():
+            view = self.new_tab(start_page=False)
+            self.navigate_view(view, normalize_input(target, self.settings.search_url))
+
+    def apply_pending_update(self, *, relaunch: bool, background: bool = False) -> bool:
         """Startet den Austausch der EXE. Mit ``relaunch`` beendet sich Nexlori sofort und startet neu."""
         pending = self._pending_update
         if pending is None or self._applying_update:
             return False
         try:
-            started = start_windows_self_update(pending["path"], pending.get("url") or RELEASES_PAGE, relaunch=relaunch)
+            started = start_windows_self_update(
+                pending["path"], pending.get("url") or RELEASES_PAGE, relaunch=relaunch,
+                background=background,
+            )
         except Exception as exc:  # noqa: BLE001
-            if relaunch:
+            if relaunch and not background:
                 self._set_update_view("error", error=f"Der Updater konnte nicht gestartet werden: {exc}")
                 self.show_update_center()
             return False
         if not started:
-            if relaunch:
+            if relaunch and not background:
                 QDesktopServices.openUrl(QUrl(pending.get("url") or RELEASES_PAGE))
             return False
         self._applying_update = True
@@ -2873,6 +2947,10 @@ QPushButton:disabled {{ color:{muted}; }}
                 f"Nexlori wurde auf {APP_VERSION} aktualisiert", "", action=("Was ist neu?", self.show_whats_new),
                 timeout_ms=12000,
             )
+
+    def show_arcade(self) -> None:
+        view = self.new_tab(start_page=False)
+        self._show_internal_page(view, "nexlori://game")
 
     def show_whats_new(self) -> None:
         view = self.new_tab(start_page=False)
@@ -2997,11 +3075,11 @@ QPushButton:disabled {{ color:{muted}; }}
     # ------------------------------------------------------------------ Interne nexlori://-Links
     def _internal_page_html(self, label: str) -> str | None:
         if label == "nexlori://game":
-            return game_page_html()
+            return game_page_html(self.theme, load_scores(self.arcade_path), motion=self.motion.mode)
         if label == "nexlori://addons":
-            return addons_page_html(self.theme)
+            return addons_page_html(self.theme, animation=self.motion.enabled)
         if label == "nexlori://home-network":
-            return home_network_page_html(self.theme)
+            return home_network_page_html(self.theme, animation=self.motion.enabled)
         if label == "nexlori://whats-new":
             return whats_new_page_html(self.theme, APP_VERSION, animation=self.motion.enabled)
         return None
@@ -3014,9 +3092,23 @@ QPushButton:disabled {{ color:{muted}; }}
         view._nexlori_internal = label
         view.setHtml(html, QUrl("about:blank"))
         if view is self.current_view():
+            if label == "nexlori://game":
+                view.setFocus()  # die Pfeiltasten sollen sofort das Spiel steuern
             self.address.setText(label)
             self.address.setModified(False)
             self.address.set_security("internal")
+
+    def save_arcade_score(self, page: QWebEnginePage, message: str) -> None:
+        """Rekorde nimmt Nexlori nur von der eigenen Spielseite an, nicht von Websites."""
+        view = QWebEngineView.forPage(page)
+        if view is None or getattr(view, "_nexlori_internal", None) != "nexlori://game":
+            return
+        if view.url().toString() not in ("", "about:blank"):
+            return
+        try:
+            record_score(self.arcade_path, message)
+        except OSError:
+            self.statusBar().showMessage("Der Rekord konnte nicht gespeichert werden.", 3000)
 
     def handle_internal_url(
         self, page: QWebEnginePage, url: QUrl, *, allow_from_address_bar: bool = False
@@ -3344,12 +3436,20 @@ QPushButton:disabled {{ color:{muted}; }}
             # Erst nach dem Layout-Durchlauf stimmen die Maße der Webseiten-Fläche.
             QTimer.singleShot(0, lambda: (self.toasts.layout_toasts(animated=False), self._status_bar.place()))
 
-    def _stop_update_worker(self) -> None:
-        """Ein laufender Download wird beim Beenden sauber abgebrochen und beim nächsten Start neu geladen."""
-        worker = self._update_worker
-        if worker is not None and worker.isRunning():
+    def _stop_workers(self) -> None:
+        """Laufende Downloads (Update, Filterlisten) beim Beenden abbrechen; sie laden beim nächsten Start neu.
+
+        Ein Thread, der nicht rechtzeitig endet, wird vom Fenster gelöst. Würde er mit dem Fenster zerstört, solange
+        er noch läuft, stürzte Nexlori beim Beenden ab.
+        """
+        for worker in (self._update_worker, self._filter_worker):
+            if worker is None or not worker.isRunning():
+                continue
             worker.requestInterruption()
-            worker.wait(4000)
+            if not worker.wait(2000):
+                worker.finished.disconnect()
+                worker.setParent(None)
+                _DETACHED_WORKERS.append(worker)
 
     def _release_web_views(self) -> None:
         """Seiten vor dem Profil freigeben (verhindert „Release of profile requested but WebEnginePage still not deleted“)."""
@@ -3397,7 +3497,7 @@ QPushButton:disabled {{ color:{muted}; }}
         self._save_settings()
         self._save_bookmarks()
         self._store_session()
-        self._stop_update_worker()
+        self._stop_workers()
         self._release_web_views()
         super().closeEvent(event)
 
@@ -3482,14 +3582,20 @@ def run(argv: list[str] | None = None) -> int:
     app.setWindowIcon(_qt_app_icon())
     app.setStyle("Fusion")
     _write_smoke_progress("application-configured")
-    start_url = None
-    if argv:
-        start_url = normalize_input(" ".join(arg for arg in argv if not arg.startswith("-")), settings.search_url)
+    background = "--background" in argv  # stiller Neustart nach einem Update
+    target = " ".join(arg for arg in argv if not arg.startswith("-")).strip()
+    start_url = normalize_input(target, settings.search_url) if target else None
+    instance = server_name(settings_path)
+    if notify_running_instance(instance, target):
+        return 0
     _write_smoke_progress("before-window-constructor")
     window = NexloriWindow(settings, settings_path, start_url)
     _write_smoke_progress("window-constructed")
     DialogThemer(lambda: window.theme, window, lambda: window.motion)
-    window.show()
+    server = InstanceServer(instance, window)
+    server.opened.connect(window.open_from_other_instance)
+    if not (background and window.tray_icon is not None and window.tray_icon.isVisible()):
+        window.show()
     _write_smoke_progress("window-shown")
     # CI runners may not expose a native interactive desktop/window handle.
     # A marker lets the Windows smoke test verify that construction reached show().
@@ -3502,4 +3608,10 @@ def run(argv: list[str] | None = None) -> int:
             )
         except OSError as exc:
             print(f"Nexlori smoke marker could not be written: {exc}", file=sys.stderr)
-    return app.exec()
+    code = app.exec()
+    if any(not worker.wait(1500) for worker in _DETACHED_WORKERS):
+        # Einstellungen, Lesezeichen und Sitzung sind gespeichert. Ein noch wartender Netzwerk-Thread würde das normale
+        # Beenden mit einem Absturz quittieren.
+        sys.stdout and sys.stdout.flush()
+        os._exit(code)
+    return code
